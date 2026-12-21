@@ -137,6 +137,12 @@ public class ScannerServiceImpl implements ScannerService {
 
         StockOHLCV cur = data.get(0);
         StockOHLCV prev = data.get(1);
+        StockOHLCV prev2 = data.get(2);
+        StockOHLCV prev3 = data.get(3);
+
+        if (!hasPrevCandleStructureSetup(prev, prev2, prev3)) {
+          continue;
+        }
 
         // 4. Candle must be green OR have lower wick > upper wick
         // OR in downtrend (lower low lower high) with upper wick > lower wick
@@ -192,6 +198,291 @@ public class ScannerServiceImpl implements ScannerService {
     return matchingStocks;
   }
 
+  @Override
+  public List<Stock> scanPriceActionSignal(TimeFrame timeframe, LocalDate date) {
+    log.info("Starting Price Action Signal scan for timeframe: {}, date: {}...", timeframe, date);
+
+    List<Stock> allStocks = stockService.list();
+
+    List<Stock> matchingStocks = new ArrayList<>();
+
+    for (Stock stock : allStocks) {
+      try {
+        String symbol = stock.getSymbol();
+        List<StockOHLCV> data = stockOHLCVService.get(symbol, timeframe, OHLCV_FETCH_COUNT, date);
+
+        if (data == null || data.size() < 200) {
+          continue;
+        }
+
+        StockOHLCV cur = data.get(0);
+        StockOHLCV prev = data.get(1);
+
+        // 4. Candle must be green OR have lower wick > upper wick
+        // OR in downtrend (lower low lower high) with upper wick > lower wick
+        double open = cur.getOpen().doubleValue();
+        double close = cur.getClose().doubleValue();
+
+        boolean isGreen = close > open;
+
+        if (!isGreen) {
+          continue;
+        }
+
+        // 1. Liquidity Filter: 10-session Avg Volume ≥ 1,000,000
+        List<TechnicalIndicator<Long>> volSma10 =
+            technicalAnalysisService.calculateVolumeSMA(symbol, data, 10);
+
+        if (volSma10 == null || volSma10.isEmpty()) {
+          continue;
+        }
+
+        double avgVol0 = volSma10.getFirst().getValue().doubleValue();
+
+        if (avgVol0 < 10_00_000) {
+          continue;
+        }
+
+        if (!hasVolumeExpansionNew(data, volSma10)) {
+          continue;
+        }
+
+        // MOving Average
+
+        if (hasPriceActionSignalNew(symbol, data, cur, prev)) {
+          matchingStocks.add(stock);
+          log.debug("Stock matched scan criteria: {}", symbol);
+        }
+
+      } catch (Exception e) {
+        log.error("Error scanning stock for volume expansion: {}", stock.getSymbol(), e);
+      }
+    }
+
+    log.info(
+        "Price scan completed. Found {} stocks matching the criteria: {}",
+        matchingStocks.size(),
+        matchingStocks.stream().map(Stock::getSymbol).toList());
+
+    return matchingStocks;
+  }
+
+  @Override
+  public List<Stock> scanPriceActionSignalEnhanced(TimeFrame timeframe, LocalDate date) {
+    log.info(
+        "Starting Price Action Signal Enhanced scan for timeframe: {}, date: {}...",
+        timeframe,
+        date);
+
+    List<Stock> allStocks = stockService.list();
+
+    List<Stock> matchingStocks = new ArrayList<>();
+    LocalDate dateYearly = LocalDate.of(date.getYear() - 1, 12, 31);
+    for (Stock stock : allStocks) {
+      try {
+
+        String symbol = stock.getSymbol();
+
+        if (!isYearlyPriceActionValid(symbol, dateYearly)) {
+          continue;
+        }
+
+        List<StockOHLCV> data = stockOHLCVService.get(symbol, timeframe, OHLCV_FETCH_COUNT, date);
+
+        if (data == null || data.size() < 200) {
+          continue;
+        }
+
+        StockOHLCV cur = data.get(0);
+        StockOHLCV prev = data.get(1);
+
+        // 1. Liquidity Filter: 10-session Avg Volume ≥ 1,000,000
+        List<TechnicalIndicator<Long>> volSma10 =
+            technicalAnalysisService.calculateVolumeSMA(symbol, data, 10);
+
+        if (volSma10 == null || volSma10.isEmpty()) {
+          continue;
+        }
+
+        double avgVol0 = volSma10.getFirst().getValue().doubleValue();
+
+        if (avgVol0 < 10_00_000) {
+          continue;
+        }
+
+        // MOving Average
+        if (hasPriceActionSignalEnhanced(symbol, data, cur, prev)) {
+          matchingStocks.add(stock);
+          log.debug("Stock matched scan criteria: {}", symbol);
+        }
+
+      } catch (Exception e) {
+        log.error("Error scanning stock for volume expansion: {}", stock.getSymbol(), e);
+      }
+    }
+
+    log.info(
+        "Price scan completed. Found {} stocks matching the criteria: {}",
+        matchingStocks.size(),
+        matchingStocks.stream().map(Stock::getSymbol).toList());
+
+    return matchingStocks;
+  }
+
+  private boolean isYearlyPriceActionValid(String symbol, LocalDate dateYearly) {
+
+    List<StockOHLCV> dataYearly =
+        stockOHLCVService.get(symbol, TimeFrame.YEARLY, OHLCV_FETCH_COUNT, dateYearly);
+
+    if (dataYearly == null || dataYearly.isEmpty()) {
+      return false;
+    }
+
+    List<TechnicalIndicator<Double>> ema5Yearly =
+        technicalAnalysisService.calculateEMA(symbol, dataYearly, 5);
+
+    if (ema5Yearly == null || ema5Yearly.isEmpty() || ema5Yearly.getFirst().getValue() == null) {
+      return false;
+    }
+
+    StockOHLCV yearlyCandle = dataYearly.getFirst();
+    StockOHLCV yearlyprevCandle = dataYearly.get(1);
+
+    double ema5ValYearly = ema5Yearly.getFirst().getValue();
+    double curCloseYearly =
+        yearlyCandle.getClose() != null ? yearlyCandle.getClose().doubleValue() : 0.0;
+    double prevCloseYearly =
+        yearlyprevCandle.getClose() != null ? yearlyprevCandle.getClose().doubleValue() : 0.0;
+    double curOpenYearly =
+        yearlyCandle.getOpen() != null ? yearlyCandle.getOpen().doubleValue() : 0.0;
+    double curLowYearly = yearlyCandle.getLow() != null ? yearlyCandle.getLow().doubleValue() : 0.0;
+    double curHighYearly =
+        yearlyCandle.getHigh() != null ? yearlyCandle.getHigh().doubleValue() : 0.0;
+    double prevHighYearly =
+        yearlyprevCandle.getHigh() != null ? yearlyprevCandle.getHigh().doubleValue() : 0.0;
+    boolean isHH = curHighYearly > prevHighYearly;
+    boolean isHC = curCloseYearly > prevCloseYearly;
+
+    if (!(isHH || isHC)) {
+      return false;
+    }
+
+    if (ema5ValYearly <= 0.0 || curCloseYearly <= 0.0) {
+      return false;
+    }
+
+    if (curCloseYearly < ema5ValYearly) {
+      return false;
+    }
+
+    boolean isRed = curOpenYearly > curCloseYearly;
+
+    return !isRed || curLowYearly <= ema5ValYearly;
+  }
+
+  private boolean hasEmaCrossoverSignal(PriceActionIndicators indicators, StockOHLCV prev) {
+
+    double prevClose = prev.getClose().doubleValue();
+    double prevOpen = prev.getOpen().doubleValue();
+    double prevLow = prev.getLow().doubleValue();
+
+    boolean isPrevBearish = prevClose < prevOpen;
+
+    boolean isEma5CrossedEma20 =
+        hasEmaCrossedLevel(
+            isPrevBearish || prevClose < indicators.prevEma20Val,
+            prevLow,
+            indicators.prevEma5Val,
+            indicators.prevEma20Val,
+            indicators.ema5Val,
+            indicators.ema20Val);
+
+    boolean isEma5CrossedEma50 =
+        hasEmaCrossedLevel(
+            isPrevBearish || prevClose < indicators.prevEma50Val,
+            prevLow,
+            indicators.prevEma5Val,
+            indicators.prevEma50Val,
+            indicators.ema5Val,
+            indicators.ema50Val);
+
+    boolean isEma5CrossedSma100 =
+        hasEmaCrossedLevel(
+            isPrevBearish || prevClose < indicators.prevSma100Val,
+            prevLow,
+            indicators.prevEma5Val,
+            indicators.prevSma100Val,
+            indicators.ema5Val,
+            indicators.sma100Val);
+
+    boolean isEma5CrossedSma200 =
+        hasEmaCrossedLevel(
+            isPrevBearish || prevClose < indicators.prevSma200Val,
+            prevLow,
+            indicators.prevEma5Val,
+            indicators.prevSma200Val,
+            indicators.ema5Val,
+            indicators.sma200Val);
+
+    return isEma5CrossedEma20 || isEma5CrossedEma50 || isEma5CrossedSma100 || isEma5CrossedSma200;
+  }
+
+  private boolean hasEmaCrossedLevel(
+      boolean previousCandleSignal,
+      double prevLow,
+      double prevEma5,
+      double prevLevel,
+      double curEma5,
+      double curLevel) {
+
+    return previousCandleSignal
+        && (isEMACrossed(prevEma5, prevLevel, curEma5, curLevel)
+            || (curEma5 > curLevel && prevLow <= prevLevel));
+  }
+
+  private boolean hasVolumeExpansionEnhanced(
+      List<StockOHLCV> data, List<TechnicalIndicator<Long>> volSma10) {
+    StockOHLCV cur = data.get(0);
+    StockOHLCV prev = data.get(1);
+
+    double v0 = cur.getVolume().doubleValue();
+    double v1 = prev.getVolume().doubleValue();
+    double v2 = data.get(2).getVolume().doubleValue();
+
+    // Use volSma20 values. Note: volSma20 has same order as data (descending)
+    double avgVol0 = volSma10.get(0).getValue().doubleValue();
+    double avgVol1 = volSma10.get(1).getValue().doubleValue();
+    double avgVol2 = volSma10.get(2).getValue().doubleValue();
+
+    boolean conditionA = v0 > avgVol0;
+    boolean conditionB = v0 > v1 * 1.5;
+    boolean conditionC = v0 * 1.10 > avgVol0;
+
+    return conditionA || conditionB || conditionC;
+  }
+
+  private boolean hasVolumeExpansionNew(
+      List<StockOHLCV> data, List<TechnicalIndicator<Long>> volSma10) {
+    StockOHLCV cur = data.get(0);
+    StockOHLCV prev = data.get(1);
+
+    double v0 = cur.getVolume().doubleValue();
+    double v1 = prev.getVolume().doubleValue();
+    double v2 = data.get(2).getVolume().doubleValue();
+
+    // Use volSma20 values. Note: volSma20 has same order as data (descending)
+    double avgVol0 = volSma10.get(0).getValue().doubleValue();
+    double avgVol1 = volSma10.get(1).getValue().doubleValue();
+    double avgVol2 = volSma10.get(2).getValue().doubleValue();
+
+    boolean conditionA = v0 > v1 && v1 > v2;
+    boolean conditionB = v0 < v1 && v1 < v2;
+    boolean conditionC = v0 > v1 && v0 > v2;
+    boolean conditionD = avgVol0 > avgVol1 && avgVol1 > avgVol2;
+
+    return conditionA || conditionB || conditionC || conditionD;
+  }
+
   private boolean hasVolumeExpansion(
       List<StockOHLCV> data, List<TechnicalIndicator<Long>> volSma10) {
     StockOHLCV cur = data.get(0);
@@ -209,31 +500,241 @@ public class ScannerServiceImpl implements ScannerService {
     boolean conditionA = v0 > v1 && v1 > v2;
     boolean conditionB = v0 < v1 && v1 < v2;
     boolean conditionC = avgVol0 > avgVol1 && avgVol1 > avgVol2;
+    boolean conditionD = v0 > avgVol0 && v0 > v1;
 
-    return conditionA || conditionB || conditionC;
+    return conditionA || conditionB || conditionC || conditionD;
   }
 
   private boolean hasPriceActionSignal(
       String symbol, List<StockOHLCV> data, StockOHLCV cur, StockOHLCV prev) {
 
-    List<TechnicalIndicator<Double>> ema5 = technicalAnalysisService.calculateEMA(symbol, data, 5);
-
-    List<TechnicalIndicator<Double>> ema20 =
-        technicalAnalysisService.calculateEMA(symbol, data, 20);
-
-    List<TechnicalIndicator<Double>> ema50 =
-        technicalAnalysisService.calculateEMA(symbol, data, 50);
-
-    List<TechnicalIndicator<Double>> sma100 =
-        technicalAnalysisService.calculatePriceSMA(symbol, data, 100);
-
-    List<TechnicalIndicator<Double>> sma200 =
-        technicalAnalysisService.calculatePriceSMA(symbol, data, 200);
-
     double curClose = cur.getClose().doubleValue();
     double prevClose = prev.getClose().doubleValue();
     double curLow = cur.getLow().doubleValue();
     double curHigh = cur.getHigh().doubleValue();
+
+    PriceActionIndicators indicators = calculatePriceActionIndicators(symbol, data);
+
+    boolean closeAboveEma5 = curClose > indicators.ema5Val;
+
+    if (shouldIgnoreEma5Signal(indicators, symbol)) {
+      return false;
+    }
+
+    boolean hasHorizontalSupport = this.hasHorizontalSupport(data, 60);
+
+    boolean hasSignal =
+        hasSignalAtLevels(indicators, curClose, prevClose, curLow, curHigh)
+            || isEma5Crossed20(
+                indicators.prevEma5Val,
+                indicators.prevEma20Val,
+                indicators.ema5Val,
+                indicators.ema20Val,
+                indicators.sma200Val,
+                indicators.prevSma200Val,
+                indicators.sma100Val,
+                indicators.prevSma100Val,
+                indicators.ema50Val,
+                indicators.prevEma50Val)
+            || isEma5Crossed50(
+                indicators.prevEma5Val,
+                indicators.prevEma20Val,
+                indicators.ema5Val,
+                indicators.ema20Val,
+                indicators.sma200Val,
+                indicators.prevSma200Val,
+                indicators.sma100Val,
+                indicators.prevSma100Val,
+                indicators.ema50Val,
+                indicators.prevEma50Val)
+            || isEma5Crossed100(
+                indicators.prevEma5Val,
+                indicators.prevEma20Val,
+                indicators.ema5Val,
+                indicators.ema20Val,
+                indicators.sma200Val,
+                indicators.prevSma200Val,
+                indicators.sma100Val,
+                indicators.prevSma100Val,
+                indicators.ema50Val,
+                indicators.prevEma50Val)
+            || isEma5Crossed200(
+                indicators.prevEma5Val,
+                indicators.prevEma20Val,
+                indicators.ema5Val,
+                indicators.ema20Val,
+                indicators.sma200Val,
+                indicators.prevSma200Val,
+                indicators.sma100Val,
+                indicators.prevSma100Val,
+                indicators.ema50Val,
+                indicators.prevEma50Val);
+
+    return closeAboveEma5 && (hasHorizontalSupport || hasSignal);
+  }
+
+  private boolean hasPriceActionSignalNew(
+      String symbol, List<StockOHLCV> data, StockOHLCV cur, StockOHLCV prev) {
+
+    double curClose = cur.getClose().doubleValue();
+    double prevClose = prev.getClose().doubleValue();
+
+    PriceActionIndicators indicators = calculatePriceActionIndicators(symbol, data);
+
+    boolean closeAboveEma5 = curClose > indicators.ema5Val;
+
+    if (!closeAboveEma5) {
+      return false;
+    }
+
+    if (!isMASignal(indicators)) {
+      return false;
+    }
+
+    boolean isEma5CrossedClose =
+        curClose > indicators.ema5Val && prevClose <= indicators.prevEma5Val;
+
+    return isEma5CrossedClose
+        || isEma5Crossed20(
+            indicators.prevEma5Val,
+            indicators.prevEma20Val,
+            indicators.ema5Val,
+            indicators.ema20Val,
+            indicators.sma200Val,
+            indicators.prevSma200Val,
+            indicators.sma100Val,
+            indicators.prevSma100Val,
+            indicators.ema50Val,
+            indicators.prevEma50Val);
+  }
+
+  private boolean hasPriceActionSignalEnhanced(
+      String symbol, List<StockOHLCV> data, StockOHLCV cur, StockOHLCV prev) {
+
+    double curClose = cur.getClose().doubleValue();
+
+    PriceActionIndicators indicators = calculatePriceActionIndicators(symbol, data);
+
+    boolean closeAboveEma5 = curClose > indicators.ema5Val;
+
+    boolean hasEmaCrossover = hasEmaCrossoverSignal(indicators, prev);
+
+    return closeAboveEma5 && hasEmaCrossover;
+  }
+
+  private boolean isMASignal(PriceActionIndicators indicators) {
+
+    int incrCount = 0;
+    if (indicators.ema5Val >= indicators.prevEma5Val) {
+      incrCount++;
+    }
+    if (indicators.ema20Val > 0.0 && indicators.ema20Val >= indicators.prevEma20Val) {
+      incrCount++;
+    }
+    if (indicators.ema50Val > 0.0 && indicators.ema50Val >= indicators.prevEma50Val) {
+      incrCount++;
+    }
+    if (indicators.sma100Val > 0.0 && indicators.sma100Val >= indicators.prevSma100Val) {
+      incrCount++;
+    }
+    if (indicators.sma200Val > 0.0 && indicators.sma200Val >= indicators.prevSma200Val) {
+      incrCount++;
+    }
+
+    if (incrCount >= 4) {
+      return true;
+    } else if (incrCount >= 3) {
+      if (indicators.prevEma20Val < indicators.prevEma5Val) {
+        if (indicators.ema20Val < indicators.prevEma20Val) {
+          return false;
+        }
+      }
+      if (indicators.prevEma50Val < indicators.prevEma5Val) {
+        if (indicators.ema50Val < indicators.prevEma50Val) {
+          return false;
+        }
+      }
+      if (indicators.prevSma100Val < indicators.prevEma5Val) {
+        if (indicators.sma100Val < indicators.prevSma100Val) {
+          return false;
+        }
+      }
+      if (indicators.prevSma200Val < indicators.prevEma5Val) {
+        if (indicators.sma200Val < indicators.prevSma200Val) {
+          return false;
+        }
+      }
+
+      return true;
+    }
+
+    return false;
+  }
+
+  private boolean shouldIgnoreEma5Signal(PriceActionIndicators indicators, String symbol) {
+    boolean ema5IsHighest =
+        indicators.ema5Val > indicators.ema20Val
+            && indicators.ema20Val > indicators.ema50Val
+            && (indicators.ema50Val > indicators.sma100Val
+                || indicators.ema50Val > indicators.sma200Val);
+
+    boolean prevEma5IsHighest =
+        indicators.prevEma5Val > indicators.prevEma20Val
+            && indicators.prevEma20Val > indicators.prevEma50Val
+            && (indicators.prevEma50Val > indicators.prevSma100Val
+                || indicators.prevEma50Val > indicators.prevSma200Val);
+
+    if (ema5IsHighest && prevEma5IsHighest) {
+      log.debug(
+          "Ignoring signal for {}: EMA5 breakout/rejection while EMA5 and Prev EMA5 is highest.",
+          symbol);
+      return true;
+    }
+
+    boolean onlyEma5Signal =
+        indicators.ema5Signal
+            && !indicators.ema20Signal
+            && !indicators.ema50Signal
+            && !indicators.sma100Signal
+            && !indicators.sma200Signal;
+
+    if (onlyEma5Signal && ema5IsHighest) {
+      log.debug("Ignoring signal for {}: EMA5 breakout/rejection while EMA5 is highest.", symbol);
+      return true;
+    }
+
+    return false;
+  }
+
+  private boolean hasSignalAtLevels(
+      PriceActionIndicators indicators,
+      double curClose,
+      double prevClose,
+      double curLow,
+      double curHigh) {
+    return indicators.ema5Signal
+        || indicators.ema20Signal
+        || indicators.ema50Signal
+        || indicators.sma100Signal
+        || indicators.sma200Signal;
+  }
+
+  private PriceActionIndicators calculatePriceActionIndicators(
+      String symbol, List<StockOHLCV> data) {
+    List<TechnicalIndicator<Double>> ema5 = technicalAnalysisService.calculateEMA(symbol, data, 5);
+    List<TechnicalIndicator<Double>> ema20 =
+        technicalAnalysisService.calculateEMA(symbol, data, 20);
+    List<TechnicalIndicator<Double>> ema50 =
+        technicalAnalysisService.calculateEMA(symbol, data, 50);
+    List<TechnicalIndicator<Double>> sma100 =
+        technicalAnalysisService.calculatePriceSMA(symbol, data, 100);
+    List<TechnicalIndicator<Double>> sma200 =
+        technicalAnalysisService.calculatePriceSMA(symbol, data, 200);
+
+    double curClose = data.get(0).getClose().doubleValue();
+    double prevClose = data.get(1).getClose().doubleValue();
+    double curLow = data.get(0).getLow().doubleValue();
+    double curHigh = data.get(0).getHigh().doubleValue();
 
     double ema5Val = ema5.getFirst().getValue();
     double ema20Val = ema20.getFirst().getValue();
@@ -241,30 +742,155 @@ public class ScannerServiceImpl implements ScannerService {
     double sma100Val = sma100.getFirst().getValue();
     double sma200Val = sma200.getFirst().getValue();
 
+    double prevEma5Val = ema5.get(1).getValue();
+    double prevEma20Val = ema20.get(1).getValue();
+    double prevEma50Val = ema50.get(1).getValue();
+    double prevSma100Val = sma100.get(1).getValue();
+    double prevSma200Val = sma200.get(1).getValue();
+
     boolean ema5Signal = isSignalAtLevel(ema5, curClose, prevClose, curLow, curHigh);
     boolean ema20Signal = isSignalAtLevel(ema20, curClose, prevClose, curLow, curHigh);
     boolean ema50Signal = isSignalAtLevel(ema50, curClose, prevClose, curLow, curHigh);
     boolean sma100Signal = isSignalAtLevel(sma100, curClose, prevClose, curLow, curHigh);
     boolean sma200Signal = isSignalAtLevel(sma200, curClose, prevClose, curLow, curHigh);
 
-    boolean ema5IsHighest =
-        ema5Val > ema20Val && ema5Val > ema50Val && ema5Val > sma100Val && ema5Val > sma200Val;
-    boolean onlyEma5Signal =
-        ema5Signal && !ema20Signal && !ema50Signal && !sma100Signal && !sma200Signal;
+    return new PriceActionIndicators(
+        ema5Val,
+        ema20Val,
+        ema50Val,
+        sma100Val,
+        sma200Val,
+        prevEma5Val,
+        prevEma20Val,
+        prevEma50Val,
+        prevSma100Val,
+        prevSma200Val,
+        ema5Signal,
+        ema20Signal,
+        ema50Signal,
+        sma100Signal,
+        sma200Signal);
+  }
 
-    if (onlyEma5Signal && ema5IsHighest) {
-      log.debug("Ignoring signal for {}: EMA5 breakout/rejection while EMA5 is highest.", symbol);
-      return false;
+  private static class PriceActionIndicators {
+    final double ema5Val;
+    final double ema20Val;
+    final double ema50Val;
+    final double sma100Val;
+    final double sma200Val;
+    final double prevEma5Val;
+    final double prevEma20Val;
+    final double prevEma50Val;
+    final double prevSma100Val;
+    final double prevSma200Val;
+    final boolean ema5Signal;
+    final boolean ema20Signal;
+    final boolean ema50Signal;
+    final boolean sma100Signal;
+    final boolean sma200Signal;
+
+    PriceActionIndicators(
+        double ema5Val,
+        double ema20Val,
+        double ema50Val,
+        double sma100Val,
+        double sma200Val,
+        double prevEma5Val,
+        double prevEma20Val,
+        double prevEma50Val,
+        double prevSma100Val,
+        double prevSma200Val,
+        boolean ema5Signal,
+        boolean ema20Signal,
+        boolean ema50Signal,
+        boolean sma100Signal,
+        boolean sma200Signal) {
+      this.ema5Val = ema5Val;
+      this.ema20Val = ema20Val;
+      this.ema50Val = ema50Val;
+      this.sma100Val = sma100Val;
+      this.sma200Val = sma200Val;
+      this.prevEma5Val = prevEma5Val;
+      this.prevEma20Val = prevEma20Val;
+      this.prevEma50Val = prevEma50Val;
+      this.prevSma100Val = prevSma100Val;
+      this.prevSma200Val = prevSma200Val;
+      this.ema5Signal = ema5Signal;
+      this.ema20Signal = ema20Signal;
+      this.ema50Signal = ema50Signal;
+      this.sma100Signal = sma100Signal;
+      this.sma200Signal = sma200Signal;
     }
+  }
 
-    boolean hasHorizontalSupport = this.hasHorizontalSupport(data, 60);
+  private boolean isEMACrossed(
+      double prevEma1Val, double prevEma2Val, double ema1Val, double ema2Val) {
+    return (prevEma1Val != 0.0 && prevEma2Val != 0.0 && ema1Val != 0.0 && ema2Val != 0.0)
+        && (prevEma1Val <= prevEma2Val && ema1Val > ema2Val);
+  }
 
-    return hasHorizontalSupport
-        || ema5Signal
-        || ema20Signal
-        || ema50Signal
-        || sma100Signal
-        || sma200Signal;
+  private boolean isEma5Crossed20(
+      double prevEma5Val,
+      double prevEma20Val,
+      double ema5Val,
+      double ema20Val,
+      double sma200Val,
+      double prevSma200Val,
+      double sma100Val,
+      double prevSma100Val,
+      double ema50Val,
+      double prevEma50Val) {
+
+    return (prevEma5Val < prevEma20Val && ema5Val >= ema20Val)
+        && ((sma200Val > prevSma200Val)
+            || (sma100Val > prevSma100Val && sma200Val == 0.0)
+            || (ema50Val > prevEma50Val && sma100Val == 0.0));
+  }
+
+  private boolean isEma5Crossed50(
+      double prevEma5Val,
+      double prevEma20Val,
+      double ema5Val,
+      double ema20Val,
+      double sma200Val,
+      double prevSma200Val,
+      double sma100Val,
+      double prevSma100Val,
+      double ema50Val,
+      double prevEma50Val) {
+
+    return (prevEma5Val < prevEma50Val && ema5Val >= ema50Val)
+        && ((sma200Val > prevSma200Val) || (sma100Val > prevSma100Val && sma200Val == 0.0));
+  }
+
+  private boolean isEma5Crossed100(
+      double prevEma5Val,
+      double prevEma20Val,
+      double ema5Val,
+      double ema20Val,
+      double sma200Val,
+      double prevSma200Val,
+      double sma100Val,
+      double prevSma100Val,
+      double ema50Val,
+      double prevEma50Val) {
+
+    return (prevEma5Val < prevSma100Val && ema5Val >= sma100Val) && ((sma200Val > prevSma200Val));
+  }
+
+  private boolean isEma5Crossed200(
+      double prevEma5Val,
+      double prevEma20Val,
+      double ema5Val,
+      double ema20Val,
+      double sma200Val,
+      double prevSma200Val,
+      double sma100Val,
+      double prevSma100Val,
+      double ema50Val,
+      double prevEma50Val) {
+
+    return (prevEma5Val < prevSma200Val && ema5Val >= sma200Val) && ((sma200Val > prevSma200Val));
   }
 
   private boolean isSignalAtLevel(
@@ -278,8 +904,10 @@ public class ScannerServiceImpl implements ScannerService {
     }
 
     double level = indicators.getFirst().getValue();
+
     return isBreakoutAtLevel(level, curClose, prevClose)
-        || hasRejectionAtLevel(indicators, level, curClose, curLow, curHigh);
+        || (hasRejectionAtLevel(indicators, level, curClose, curLow, curHigh)
+            && (curClose > prevClose));
   }
 
   private boolean isBreakoutAtLevel(double level, double curClose, double prevClose) {
@@ -380,7 +1008,10 @@ public class ScannerServiceImpl implements ScannerService {
 
       List<Integer> touches = findTouches(data, supportLevel, limit);
 
-      if (isValidSupport(touches)) {
+      boolean isGreenCandle =
+          data.getFirst().getClose().doubleValue() > data.getFirst().getOpen().doubleValue();
+
+      if (isValidSupport(touches) && isGreenCandle) {
         return true;
       }
     }
@@ -468,6 +1099,50 @@ public class ScannerServiceImpl implements ScannerService {
     }
 
     return false;
+  }
+
+  /**
+   * Previous-candle structure vs older candles (data is newest-first).
+   *
+   * <p>Keeps the stock if any of:
+   *
+   * <ol>
+   *   <li>prev LL+LH vs prev2, and prev + prev2 are red
+   *   <li>prev HH+HL vs prev2, and prev2 + prev3 are red
+   *   <li>prev HH+HL vs prev2, and prev2 is green
+   * </ol>
+   */
+  private boolean hasPrevCandleStructureSetup(StockOHLCV prev, StockOHLCV prev2, StockOHLCV prev3) {
+    boolean prevLlLh = hasLowerLowAndLowerHigh(prev, prev2);
+    boolean prevHhHl = hasHigherHighAndHigherLow(prev, prev2);
+    boolean prevRed = isRed(prev);
+    boolean prev2Red = isRed(prev2);
+    boolean prev2Green = isGreen(prev2);
+    boolean prev3Red = isRed(prev3);
+
+    boolean setup1 = prevLlLh && prevRed && prev2Red;
+    boolean setup2 = prevHhHl && prev2Red && prev3Red;
+    boolean setup3 = prevHhHl && prev2Green;
+
+    return setup1 || setup2 || setup3;
+  }
+
+  private boolean hasLowerLowAndLowerHigh(StockOHLCV newer, StockOHLCV older) {
+    return newer.getLow().doubleValue() < older.getLow().doubleValue()
+        && newer.getHigh().doubleValue() < older.getHigh().doubleValue();
+  }
+
+  private boolean hasHigherHighAndHigherLow(StockOHLCV newer, StockOHLCV older) {
+    return newer.getHigh().doubleValue() > older.getHigh().doubleValue()
+        && newer.getLow().doubleValue() > older.getLow().doubleValue();
+  }
+
+  private boolean isRed(StockOHLCV candle) {
+    return candle.getClose().doubleValue() < candle.getOpen().doubleValue();
+  }
+
+  private boolean isGreen(StockOHLCV candle) {
+    return candle.getClose().doubleValue() > candle.getOpen().doubleValue();
   }
 
   /**

@@ -6,6 +6,8 @@ import com.equityseer.type.TimeFrame;
 import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.time.temporal.TemporalAdjusters;
+import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
@@ -149,6 +151,8 @@ public class StockOHLCVServiceImpl implements StockOHLCVService {
         return getWeeklyData(symbol, countBack, upToDate);
       case MONTHLY:
         return getMonthlyData(symbol, countBack, upToDate);
+      case QUARTERLY:
+        return getQuarterlyData(symbol, countBack, upToDate);
       case YEARLY:
         return getYearlyData(symbol, countBack, upToDate);
       default:
@@ -170,6 +174,12 @@ public class StockOHLCVServiceImpl implements StockOHLCVService {
     List<StockOHLCV> dailyData = repository.findBySymbolAndDateBetween(symbol, startDate, upToDate);
 
     return aggregateMonthlyData(dailyData);
+  }
+
+  private List<StockOHLCV> getQuarterlyData(String symbol, int countBack, LocalDate upToDate) {
+    LocalDate startDate = upToDate.minusMonths(countBack * 3L);
+    List<StockOHLCV> dailyData = repository.findBySymbolAndDateBetween(symbol, startDate, upToDate);
+    return aggregateQuarterlyData(dailyData);
   }
 
   private List<StockOHLCV> getYearlyData(String symbol, int countBack, LocalDate upToDate) {
@@ -218,6 +228,17 @@ public class StockOHLCVServiceImpl implements StockOHLCVService {
         .toList();
   }
 
+  private List<StockOHLCV> aggregateQuarterlyData(List<StockOHLCV> dailyData) {
+    return dailyData.stream()
+        .collect(java.util.stream.Collectors.groupingBy(ohlcv -> quarterStart(ohlcv.getDate())))
+        .entrySet()
+        .stream()
+        .sorted((e1, e2) -> e2.getKey().compareTo(e1.getKey()))
+        .limit(700)
+        .map(entry -> createAggregatedOHLCV(entry.getValue(), entry.getKey()))
+        .toList();
+  }
+
   private List<StockOHLCV> aggregateYearlyData(List<StockOHLCV> dailyData) {
     return dailyData.stream()
         .collect(
@@ -235,13 +256,21 @@ public class StockOHLCVServiceImpl implements StockOHLCVService {
         .toList();
   }
 
+  static LocalDate quarterStart(LocalDate date) {
+    int month = ((date.getMonthValue() - 1) / 3) * 3 + 1;
+    return LocalDate.of(date.getYear(), month, 1);
+  }
+
   private StockOHLCV createAggregatedOHLCV(List<StockOHLCV> data, LocalDate periodDate) {
     if (data.isEmpty()) {
       return null;
     }
 
-    BigDecimal open = data.get(0).getOpen();
-    BigDecimal close = data.get(data.size() - 1).getClose();
+    List<StockOHLCV> sorted = new ArrayList<>(data);
+    sorted.sort(Comparator.comparing(StockOHLCV::getDate));
+
+    BigDecimal open = sorted.get(0).getOpen();
+    BigDecimal close = sorted.get(sorted.size() - 1).getClose();
 
     BigDecimal high =
         data.stream().map(StockOHLCV::getHigh).max(BigDecimal::compareTo).orElse(BigDecimal.ZERO);

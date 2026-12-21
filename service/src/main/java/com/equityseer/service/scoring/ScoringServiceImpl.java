@@ -139,8 +139,7 @@ public class ScoringServiceImpl implements ScoringService {
     }
 
     // 🔻 Bearish EMA5 and EMA20 Trend Penalty
-    double mid = (s.cur.getHigh().doubleValue() + s.cur.getLow().doubleValue()) / 2;
-    if (s.ema5 < s.prevEma5 && s.ema20 < s.prevEma20 && mid < s.cur.getClose().doubleValue()) {
+    if (s.ema5 < s.prevEma5 && s.ema20 < s.prevEma20 && s.cur.getClose().doubleValue() < s.ema5) {
       totalPenalty += 5.0;
     }
 
