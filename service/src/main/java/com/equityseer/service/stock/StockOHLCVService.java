@@ -22,4 +22,6 @@ public interface StockOHLCVService {
   List<StockOHLCV> get(String symbol, TimeFrame timeframe, int countBack);
 
   List<StockOHLCV> get(String symbol, TimeFrame timeframe, int countBack, LocalDate upToDate);
+
+  List<StockOHLCV> aggregate(List<StockOHLCV> dailyData, TimeFrame timeframe);
 }

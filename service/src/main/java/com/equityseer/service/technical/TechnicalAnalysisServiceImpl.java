@@ -209,4 +209,18 @@ public class TechnicalAnalysisServiceImpl implements TechnicalAnalysisService {
     log.debug("Calculated Volume SMA for {} data points", result.size());
     return result;
   }
+
+  @Override
+  public List<TechnicalIndicator<Double>> calculateATR(
+      String symbol, List<StockOHLCV> data, int period) {
+    log.debug("Calculating ATR for symbol: {}, period: {}", symbol, period);
+    return WilderIndicators.calculateAtr(data, period);
+  }
+
+  @Override
+  public List<TechnicalIndicator<Double>> calculateADX(
+      String symbol, List<StockOHLCV> data, int period) {
+    log.debug("Calculating ADX for symbol: {}, period: {}", symbol, period);
+    return WilderIndicators.calculateAdx(data, period);
+  }
 }

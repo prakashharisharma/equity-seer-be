@@ -47,4 +47,24 @@ public interface TechnicalAnalysisService {
    */
   List<TechnicalIndicator<Long>> calculateVolumeSMA(
       String symbol, List<StockOHLCV> data, int period);
+
+  /**
+   * Calculate Average True Range (ATR) using Wilder smoothing.
+   *
+   * @param symbol Stock symbol
+   * @param data List of OHLCV data (newest first)
+   * @param period Period for ATR calculation (typically 14)
+   * @return List of TechnicalIndicator&lt;Double&gt; with ATR values (newest first)
+   */
+  List<TechnicalIndicator<Double>> calculateATR(String symbol, List<StockOHLCV> data, int period);
+
+  /**
+   * Calculate Average Directional Index (ADX) using Wilder smoothing.
+   *
+   * @param symbol Stock symbol
+   * @param data List of OHLCV data (newest first)
+   * @param period Period for ADX calculation (typically 14)
+   * @return List of TechnicalIndicator&lt;Double&gt; with ADX values (newest first)
+   */
+  List<TechnicalIndicator<Double>> calculateADX(String symbol, List<StockOHLCV> data, int period);
 }

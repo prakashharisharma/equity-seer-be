@@ -24,4 +24,8 @@ public interface ScannerService {
    * @return List of stocks matching the criteria
    */
   List<Stock> scanVolumeExpansionWithPriceActionSignal(TimeFrame timeframe, LocalDate date);
+
+  List<Stock> scanPriceActionSignal(TimeFrame timeframe, LocalDate date);
+
+  List<Stock> scanPriceActionSignalEnhanced(TimeFrame timeframe, LocalDate date);
 }

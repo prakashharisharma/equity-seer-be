@@ -3,9 +3,9 @@ package com.equityseer.service.stock;
 import com.equityseer.entity.stock.StockOHLCV;
 import com.equityseer.repository.stock.StockOHLCVRepository;
 import com.equityseer.type.TimeFrame;
+import com.equityseer.util.CandleAggregator;
 import java.math.BigDecimal;
 import java.time.LocalDate;
-import java.time.temporal.TemporalAdjusters;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
@@ -16,6 +16,8 @@ import org.springframework.transaction.annotation.Transactional;
 @Slf4j
 @Service
 public class StockOHLCVServiceImpl implements StockOHLCVService {
+  private static final int MAX_AGGREGATED_PERIODS = 700;
+
   private final StockOHLCVRepository repository;
 
   public StockOHLCVServiceImpl(StockOHLCVRepository repository) {
@@ -149,11 +151,27 @@ public class StockOHLCVServiceImpl implements StockOHLCVService {
         return getWeeklyData(symbol, countBack, upToDate);
       case MONTHLY:
         return getMonthlyData(symbol, countBack, upToDate);
+      case QUARTERLY:
+        return getQuarterlyData(symbol, countBack, upToDate);
       case YEARLY:
         return getYearlyData(symbol, countBack, upToDate);
       default:
         throw new IllegalArgumentException("Unsupported timeframe: " + timeframe);
     }
+  }
+
+  @Override
+  public List<StockOHLCV> aggregate(List<StockOHLCV> dailyData, TimeFrame timeframe) {
+    if (dailyData == null || dailyData.isEmpty() || timeframe == null) {
+      return List.of();
+    }
+    return switch (timeframe) {
+      case DAILY -> dailyData;
+      case WEEKLY -> aggregateWeeklyData(dailyData);
+      case MONTHLY -> aggregateMonthlyData(dailyData);
+      case QUARTERLY -> aggregateQuarterlyData(dailyData);
+      case YEARLY -> aggregateYearlyData(dailyData);
+    };
   }
 
   private List<StockOHLCV> getWeeklyData(String symbol, int countBack, LocalDate upToDate) {
@@ -172,6 +190,12 @@ public class StockOHLCVServiceImpl implements StockOHLCVService {
     return aggregateMonthlyData(dailyData);
   }
 
+  private List<StockOHLCV> getQuarterlyData(String symbol, int countBack, LocalDate upToDate) {
+    LocalDate startDate = upToDate.minusMonths(countBack * 3L);
+    List<StockOHLCV> dailyData = repository.findBySymbolAndDateBetween(symbol, startDate, upToDate);
+    return aggregateQuarterlyData(dailyData);
+  }
+
   private List<StockOHLCV> getYearlyData(String symbol, int countBack, LocalDate upToDate) {
     LocalDate startDate = upToDate.minusYears(countBack);
 
@@ -181,85 +205,28 @@ public class StockOHLCVServiceImpl implements StockOHLCVService {
   }
 
   private List<StockOHLCV> aggregateWeeklyData(List<StockOHLCV> dailyData) {
-    return dailyData.stream()
-        .collect(
-            java.util.stream.Collectors.groupingBy(
-                ohlcv -> {
-                  LocalDate date = ohlcv.getDate();
-                  return date.with(TemporalAdjusters.previousOrSame(java.time.DayOfWeek.MONDAY));
-                }))
-        .entrySet()
-        .stream()
-        .sorted((e1, e2) -> e2.getKey().compareTo(e1.getKey()))
-        .limit(700)
-        .map(
-            entry -> {
-              List<StockOHLCV> weekData = entry.getValue();
-              return createAggregatedOHLCV(weekData, entry.getKey());
-            })
-        .toList();
+    return aggregateCapped(dailyData, TimeFrame.WEEKLY);
   }
 
   private List<StockOHLCV> aggregateMonthlyData(List<StockOHLCV> dailyData) {
-    return dailyData.stream()
-        .collect(
-            java.util.stream.Collectors.groupingBy(
-                ohlcv ->
-                    LocalDate.of(ohlcv.getDate().getYear(), ohlcv.getDate().getMonthValue(), 1)))
-        .entrySet()
-        .stream()
-        .sorted((e1, e2) -> e2.getKey().compareTo(e1.getKey()))
-        .limit(700)
-        .map(
-            entry -> {
-              List<StockOHLCV> monthData = entry.getValue();
-              return createAggregatedOHLCV(monthData, entry.getKey());
-            })
-        .toList();
+    return aggregateCapped(dailyData, TimeFrame.MONTHLY);
+  }
+
+  private List<StockOHLCV> aggregateQuarterlyData(List<StockOHLCV> dailyData) {
+    return aggregateCapped(dailyData, TimeFrame.QUARTERLY);
   }
 
   private List<StockOHLCV> aggregateYearlyData(List<StockOHLCV> dailyData) {
-    return dailyData.stream()
-        .collect(
-            java.util.stream.Collectors.groupingBy(
-                ohlcv -> LocalDate.of(ohlcv.getDate().getYear(), 1, 1)))
-        .entrySet()
-        .stream()
-        .sorted((e1, e2) -> e2.getKey().compareTo(e1.getKey()))
-        .limit(700)
-        .map(
-            entry -> {
-              List<StockOHLCV> yearData = entry.getValue();
-              return createAggregatedOHLCV(yearData, entry.getKey());
-            })
+    return aggregateCapped(dailyData, TimeFrame.YEARLY);
+  }
+
+  private static List<StockOHLCV> aggregateCapped(List<StockOHLCV> dailyData, TimeFrame timeFrame) {
+    return CandleAggregator.aggregate(dailyData, timeFrame).stream()
+        .limit(MAX_AGGREGATED_PERIODS)
         .toList();
   }
 
-  private StockOHLCV createAggregatedOHLCV(List<StockOHLCV> data, LocalDate periodDate) {
-    if (data.isEmpty()) {
-      return null;
-    }
-
-    BigDecimal open = data.get(0).getOpen();
-    BigDecimal close = data.get(data.size() - 1).getClose();
-
-    BigDecimal high =
-        data.stream().map(StockOHLCV::getHigh).max(BigDecimal::compareTo).orElse(BigDecimal.ZERO);
-
-    BigDecimal low =
-        data.stream().map(StockOHLCV::getLow).min(BigDecimal::compareTo).orElse(BigDecimal.ZERO);
-
-    Long volume = data.stream().mapToLong(StockOHLCV::getVolume).sum();
-
-    StockOHLCV aggregated = new StockOHLCV();
-    aggregated.setSymbol(data.get(0).getSymbol());
-    aggregated.setDate(periodDate);
-    aggregated.setOpen(open);
-    aggregated.setHigh(high);
-    aggregated.setLow(low);
-    aggregated.setClose(close);
-    aggregated.setVolume(volume);
-
-    return aggregated;
+  static LocalDate quarterStart(LocalDate date) {
+    return CandleAggregator.quarterStart(date);
   }
 }
