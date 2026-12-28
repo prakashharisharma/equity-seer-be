@@ -2,10 +2,13 @@ package com.equityseer.service.stock;
 
 import com.equityseer.entity.stock.StockOHLCV;
 import com.equityseer.repository.stock.StockOHLCVRepository;
+import com.equityseer.service.engine.series.CorporateActionAdjuster;
 import com.equityseer.type.TimeFrame;
 import com.equityseer.util.CandleAggregator;
 import java.math.BigDecimal;
 import java.time.LocalDate;
+import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
@@ -17,6 +20,8 @@ import org.springframework.transaction.annotation.Transactional;
 @Service
 public class StockOHLCVServiceImpl implements StockOHLCVService {
   private static final int MAX_AGGREGATED_PERIODS = 700;
+  private static final double CORPORATE_ACTION_MAX_DROP_RATIO = 0.60;
+  private static final double CORPORATE_ACTION_MIN_RISE_RATIO = 1.80;
 
   private final StockOHLCVRepository repository;
 
@@ -158,6 +163,41 @@ public class StockOHLCVServiceImpl implements StockOHLCVService {
       default:
         throw new IllegalArgumentException("Unsupported timeframe: " + timeframe);
     }
+  }
+
+  @Override
+  public List<StockOHLCV> getAdjusted(
+      String symbol, TimeFrame timeframe, int countBack, LocalDate upToDate) {
+    requireNonBlank(symbol, "symbol must not be blank");
+    Objects.requireNonNull(upToDate, "upToDate must not be null");
+    int count = countBack <= 0 ? 700 : countBack;
+    List<StockOHLCV> daily =
+        new ArrayList<>(
+            timeframe == TimeFrame.DAILY
+                ? get(symbol, TimeFrame.DAILY, count, upToDate)
+                : repository.findBySymbolAndDateBetween(
+                    symbol, rangeStart(timeframe, count, upToDate), upToDate));
+    daily.sort(Comparator.comparing(StockOHLCV::getDate));
+    List<StockOHLCV> adjusted =
+        CorporateActionAdjuster.backAdjust(
+            daily, CORPORATE_ACTION_MAX_DROP_RATIO, CORPORATE_ACTION_MIN_RISE_RATIO);
+    if (adjusted != daily) {
+      log.debug("{} {} candles back-adjusted for suspected corporate actions", symbol, timeframe);
+    }
+    if (timeframe == TimeFrame.DAILY) {
+      return adjusted.reversed();
+    }
+    return aggregateCapped(adjusted, timeframe);
+  }
+
+  private static LocalDate rangeStart(TimeFrame timeframe, int countBack, LocalDate upToDate) {
+    return switch (timeframe) {
+      case DAILY -> upToDate;
+      case WEEKLY -> upToDate.minusWeeks(countBack);
+      case MONTHLY -> upToDate.minusMonths(countBack);
+      case QUARTERLY -> upToDate.minusMonths(countBack * 3L);
+      case YEARLY -> upToDate.minusYears(countBack);
+    };
   }
 
   @Override

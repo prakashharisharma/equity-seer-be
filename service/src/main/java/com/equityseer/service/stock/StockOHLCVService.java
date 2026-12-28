@@ -23,5 +23,12 @@ public interface StockOHLCVService {
 
   List<StockOHLCV> get(String symbol, TimeFrame timeframe, int countBack, LocalDate upToDate);
 
+  /**
+   * Like {@link #get(String, TimeFrame, int, LocalDate)}, but daily candles are back-adjusted for
+   * suspected splits, bonuses and consolidations before aggregation.
+   */
+  List<StockOHLCV> getAdjusted(
+      String symbol, TimeFrame timeframe, int countBack, LocalDate upToDate);
+
   List<StockOHLCV> aggregate(List<StockOHLCV> dailyData, TimeFrame timeframe);
 }

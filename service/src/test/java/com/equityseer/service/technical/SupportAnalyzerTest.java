@@ -45,6 +45,25 @@ class SupportAnalyzerTest {
   }
 
   @Test
+  void dipAndRecoverPairInSeedDoesNotHideHigherLow() {
+    List<StockOHLCV> candles =
+        List.of(
+            candle(0, 110, 120, 108, 118),
+            candle(1, 106, 110, 101, 108),
+            noWick(2),
+            candle(3, 106, 110, 100.5, 108),
+            candle(4, 108, 109, 88, 90),
+            candle(5, 89, 112, 88, 110),
+            candle(6, 106, 110, 101, 108));
+
+    SupportFilterResult result = analyzer.horizontalSupportInWindow(candles);
+
+    assertThat(result.valid()).isTrue();
+    assertThat(result.support()).isEqualTo(101);
+    assertThat(result.respectCount()).isEqualTo(4);
+  }
+
+  @Test
   void touchLimitIsSupportLinePlusOnePointSevenPercent() {
     List<StockOHLCV> within =
         seeded(candle(2, 106, 110, 102.7, 105), noWick(3), candle(4, 106, 110, 102.7, 105));
@@ -94,6 +113,7 @@ class SupportAnalyzerTest {
 
     assertThat(result.valid()).isTrue();
     assertThat(result.respectCount()).isEqualTo(4);
+    assertThat(result.flipCount()).isZero();
   }
 
   @Test
@@ -105,6 +125,40 @@ class SupportAnalyzerTest {
     assertThat(result.valid()).isFalse();
     assertThat(result.respectCount()).isEqualTo(2);
     assertThat(result.reason()).isEqualTo("respect count below 3");
+  }
+
+  @Test
+  void validWithTwoTouchesThreeCandlesApart() {
+    List<StockOHLCV> candles =
+        List.of(
+            candle(0, 110, 120, 108, 118),
+            candle(1, 106, 110, 100, 108),
+            noWick(2),
+            noWick(3),
+            noWick(4),
+            candle(5, 106, 110, 100.5, 108));
+
+    SupportFilterResult result = analyzer.horizontalSupportInWindow(candles);
+
+    assertThat(result.valid()).isTrue();
+    assertThat(result.support()).isEqualTo(100.5);
+    assertThat(result.respectCount()).isEqualTo(2);
+  }
+
+  @Test
+  void invalidWithTwoTouchesOnlyTwoCandlesApart() {
+    List<StockOHLCV> candles =
+        List.of(
+            candle(0, 110, 120, 108, 118),
+            candle(1, 106, 110, 100, 108),
+            noWick(2),
+            noWick(3),
+            candle(4, 106, 110, 100.5, 108));
+
+    SupportFilterResult result = analyzer.horizontalSupportInWindow(candles);
+
+    assertThat(result.valid()).isFalse();
+    assertThat(result.respectCount()).isEqualTo(2);
   }
 
   @Test
@@ -130,16 +184,69 @@ class SupportAnalyzerTest {
   }
 
   @Test
-  void invalidWhenCloseBelowLineIsNotRedThenGreenRecovery() {
-    List<StockOHLCV> greenBelow =
-        seeded(candle(2, 97, 100, 96, 99), candle(3, 102, 106, 102, 104), noWick(4));
-    List<StockOHLCV> redThenRed =
-        seeded(candle(2, 104, 105, 97, 98), candle(3, 110, 112, 102, 104), noWick(4));
+  void touchesBeforeLastBreakDoNotCount() {
+    List<StockOHLCV> candles =
+        List.of(
+            candle(0, 110, 120, 108, 118),
+            candle(1, 106, 110, 100.5, 105),
+            candle(2, 97, 100, 96, 99),
+            candle(3, 99, 112, 98, 110),
+            noWick(4),
+            noWick(5),
+            candle(6, 106, 110, 101, 108),
+            noWick(7),
+            candle(8, 106, 110, 100, 108));
 
-    assertThat(analyzer.horizontalSupportInWindow(greenBelow).reason())
-        .isEqualTo("close below support");
-    assertThat(analyzer.horizontalSupportInWindow(redThenRed).reason())
-        .isEqualTo("close below support");
+    SupportFilterResult result = analyzer.horizontalSupportInWindow(candles);
+
+    assertThat(result.valid()).isFalse();
+    assertThat(result.support()).isEqualTo(101);
+    assertThat(result.respectCount()).isEqualTo(2);
+  }
+
+  @Test
+  void supportBrokenEarlierIsRescoredFromLaterRecovery() {
+    List<StockOHLCV> candles =
+        List.of(
+            candle(0, 110, 120, 108, 118),
+            candle(1, 90, 100, 89, 92),
+            candle(2, 92, 112, 91, 110),
+            candle(3, 106, 110, 100.5, 105),
+            noWick(4),
+            candle(5, 106, 110, 101, 108),
+            noWick(6),
+            candle(7, 106, 110, 100, 108));
+
+    SupportFilterResult result = analyzer.horizontalSupportInWindow(candles);
+
+    assertThat(result.valid()).isTrue();
+    assertThat(result.support()).isEqualTo(101);
+    assertThat(result.respectCount()).isEqualTo(3);
+    assertThat(result.flipCount()).isZero();
+  }
+
+  @Test
+  void flipCountIsTouchCountOfResistanceBeforeBreakout() {
+    List<StockOHLCV> candles =
+        List.of(
+            candle(0, 96, 100, 94, 95),
+            candle(1, 95, 96, 94, 96),
+            candle(2, 96, 100.5, 94, 95),
+            candle(3, 95, 96, 94, 96),
+            candle(4, 96, 100.2, 94, 95),
+            candle(5, 96, 112, 95, 110),
+            candle(6, 106, 110, 100.5, 105),
+            noWick(7),
+            candle(8, 106, 110, 101, 108),
+            noWick(9),
+            candle(10, 106, 110, 100, 108));
+
+    SupportFilterResult result = analyzer.horizontalSupportInWindow(candles);
+
+    assertThat(result.valid()).isTrue();
+    assertThat(result.support()).isEqualTo(101);
+    assertThat(result.respectCount()).isEqualTo(3);
+    assertThat(result.flipCount()).isEqualTo(3);
   }
 
   @Test
@@ -249,6 +356,31 @@ class SupportAnalyzerTest {
   }
 
   @Test
+  void steppedBackSupportCountsTouchesAfterItsWindow() {
+    List<StockOHLCV> candles =
+        List.of(
+            candle(0, 110, 120, 108, 118),
+            candle(1, 106, 110, 100, 105),
+            noWick(2),
+            noWick(3),
+            noWick(4),
+            candle(5, 106, 110, 90, 105),
+            noWick(6),
+            candle(7, 106, 110, 94, 105),
+            noWick(8),
+            noWick(9),
+            noWick(10),
+            noWick(11));
+
+    SupportFilterResult result = analyzer.horizontalSupport(candles);
+
+    assertThat(analyzer.horizontalSupportInWindow(candles).valid()).isFalse();
+    assertThat(result.valid()).isTrue();
+    assertThat(result.support()).isEqualTo(100);
+    assertThat(result.respectCount()).isEqualTo(3);
+  }
+
+  @Test
   void skipsEarlierSupportBrokenByLaterCandles() {
     List<StockOHLCV> candles =
         new ArrayList<>(seeded(candle(2, 106, 110, 100.5, 105), noWick(3), noWick(4)));
@@ -266,7 +398,7 @@ class SupportAnalyzerTest {
   void horizontalSupportBySymbolReadsCompletedQuarters() {
     StockOHLCVService ohlcv = mock(StockOHLCVService.class);
     LocalDate quarterEnd = LocalDate.of(2026, 9, 30);
-    when(ohlcv.get("TCS", TimeFrame.QUARTERLY, 41, quarterEnd))
+    when(ohlcv.getAdjusted("TCS", TimeFrame.QUARTERLY, 41, quarterEnd))
         .thenReturn(seeded(noWick(2), noWick(3), candle(4, 106, 110, 100.5, 105)));
 
     SupportFilterResult result =
@@ -281,7 +413,7 @@ class SupportAnalyzerTest {
   void horizontalSupportBySymbolReadsCompletedWeeks() {
     StockOHLCVService ohlcv = mock(StockOHLCVService.class);
     LocalDate lastSunday = LocalDate.of(2026, 11, 15);
-    when(ohlcv.get("TCS", TimeFrame.WEEKLY, 41, lastSunday))
+    when(ohlcv.getAdjusted("TCS", TimeFrame.WEEKLY, 41, lastSunday))
         .thenReturn(seeded(noWick(2), noWick(3), candle(4, 106, 110, 100.5, 105)));
 
     SupportFilterResult result =
