@@ -1,21 +1,32 @@
 package com.equityseer.service.trading;
 
 import com.equityseer.config.MultiTimeframeStrategyConfig;
+import com.equityseer.config.StrategyLConfig;
 import com.equityseer.entity.trading.BacktestExperiment;
 import com.equityseer.entity.trading.BacktestResult;
 import com.equityseer.entity.trading.ComparisonReport;
+import com.equityseer.entity.trading.EmaTurnMatch;
 import com.equityseer.entity.trading.MonthlyEntryResult;
 import com.equityseer.entity.trading.MonthlyRegimeResult;
 import com.equityseer.entity.trading.PerformanceMetrics;
 import com.equityseer.entity.trading.QuarterlyTrendResult;
+import com.equityseer.entity.trading.StrategyAMatch;
+import com.equityseer.entity.trading.StrategyEMatch;
+import com.equityseer.entity.trading.StrategyFMatch;
+import com.equityseer.entity.trading.StrategyLMatch;
+import com.equityseer.entity.trading.StrategySMatch;
+import com.equityseer.entity.trading.StrategyWMatch;
 import com.equityseer.entity.trading.TradeSignal;
 import com.equityseer.entity.trading.YearlyTrendResult;
 import com.equityseer.type.MonthlyEntryStrategy;
+import com.equityseer.type.TimeFrame;
 import com.equityseer.util.CompletedCandleSelector;
 import java.time.LocalDate;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.Function;
+import java.util.function.Supplier;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
@@ -29,6 +40,14 @@ public class MultiTimeframeTradingStrategy {
   private final QuarterlyTrendAnalyzer quarterlyTrendAnalyzer;
   private final MonthlyRegimeAnalyzer monthlyRegimeAnalyzer;
   private final MonthlyEntryAnalyzer monthlyEntryAnalyzer;
+  private final EmaTurnStrategyAnalyzer emaTurnStrategyAnalyzer;
+  private final StrategyEAnalyzer strategyEAnalyzer;
+  private final StrategyFAnalyzer strategyFAnalyzer;
+  private final StrategyWAnalyzer strategyWAnalyzer;
+  private final StrategyLAnalyzer strategyLAnalyzer;
+  private final StrategySAnalyzer strategySAnalyzer;
+  private final StrategyAAnalyzer strategyAAnalyzer;
+  private final MonthlyVolumeFilter monthlyVolumeFilter;
   private final MonthlyExitAnalyzer monthlyExitAnalyzer;
   private final BacktestEngine backtestEngine;
   private final BacktestPerformanceAnalyzer performanceAnalyzer;
@@ -116,7 +135,150 @@ public class MultiTimeframeTradingStrategy {
   public MonthlyEntryResult evaluateMonthly(
       String symbol, LocalDate signalDate, MultiTimeframeStrategyConfig config) {
     LocalDate monthlyAsOf = CompletedCandleSelector.completedMonthlyEnd(signalDate);
-    return monthlyEntryAnalyzer.analyzeMonthlyEntry(symbol, monthlyAsOf, config);
+    return monthlyVolumeGated(
+        symbol,
+        monthlyAsOf,
+        sufficient -> monthlyEntryRejected(symbol, sufficient),
+        () -> monthlyEntryAnalyzer.analyzeMonthlyEntry(symbol, monthlyAsOf, config));
+  }
+
+  /**
+   * Evaluate Strategy D on the monthly timeframe. Callers apply yearly and quarterly filters before
+   * using this result.
+   */
+  public MonthlyEntryResult evaluateStrategyD(
+      String symbol, LocalDate signalDate, MultiTimeframeStrategyConfig config) {
+    LocalDate monthlyAsOf = CompletedCandleSelector.completedMonthlyEnd(signalDate);
+    return monthlyVolumeGated(
+        symbol,
+        monthlyAsOf,
+        sufficient -> monthlyEntryRejected(symbol, sufficient),
+        () -> monthlyEntryAnalyzer.analyzeStrategyD(symbol, monthlyAsOf, config));
+  }
+
+  public EmaTurnMatch evaluateEy(
+      String symbol, LocalDate signalDate, MultiTimeframeStrategyConfig config) {
+    LocalDate yearlyAsOf =
+        CompletedCandleSelector.completedYearlyEnd(
+            signalDate, config.isUseRunningHigherTimeframes());
+    return emaTurnStrategyAnalyzer.evaluateYearly(symbol, yearlyAsOf, config);
+  }
+
+  public EmaTurnMatch evaluateEq(
+      String symbol, LocalDate signalDate, MultiTimeframeStrategyConfig config) {
+    LocalDate quarterlyAsOf =
+        CompletedCandleSelector.completedQuarterlyEnd(
+            signalDate, config.isUseRunningHigherTimeframes());
+    return emaTurnStrategyAnalyzer.evaluateQuarterly(symbol, quarterlyAsOf, config);
+  }
+
+  public EmaTurnMatch evaluateEm(
+      String symbol, LocalDate signalDate, MultiTimeframeStrategyConfig config) {
+    LocalDate monthlyAsOf = CompletedCandleSelector.completedMonthlyEnd(signalDate);
+    return monthlyVolumeGated(
+        symbol,
+        monthlyAsOf,
+        sufficient -> EmaTurnMatch.builder().symbol(symbol).hasSufficientData(sufficient).build(),
+        () -> emaTurnStrategyAnalyzer.evaluateMonthly(symbol, monthlyAsOf, config));
+  }
+
+  public StrategyEMatch evaluateStrategyE(
+      String symbol, LocalDate signalDate, MultiTimeframeStrategyConfig config) {
+    LocalDate monthlyAsOf = CompletedCandleSelector.completedMonthlyEnd(signalDate);
+    return monthlyVolumeGated(
+        symbol,
+        monthlyAsOf,
+        sufficient -> StrategyEMatch.builder().symbol(symbol).hasSufficientData(sufficient).build(),
+        () -> strategyE(symbol, monthlyAsOf, config));
+  }
+
+  private StrategyEMatch strategyE(
+      String symbol, LocalDate monthlyAsOf, MultiTimeframeStrategyConfig config) {
+    StrategyEMatch match = strategyEAnalyzer.evaluate(symbol, monthlyAsOf, config);
+    strategyEAnalyzer.confirmWeekly(match, monthlyAsOf, config);
+    return match;
+  }
+
+  public boolean isStrategyEMatch(StrategyEMatch match) {
+    return match != null && match.isHasSufficientData() && match.isMatched();
+  }
+
+  public StrategyFMatch evaluateStrategyF(
+      String symbol, LocalDate signalDate, MultiTimeframeStrategyConfig config) {
+    return monthlyVolumeGated(
+        symbol,
+        signalDate,
+        sufficient -> StrategyFMatch.builder().symbol(symbol).hasSufficientData(sufficient).build(),
+        () -> strategyFAnalyzer.evaluate(symbol, signalDate, config));
+  }
+
+  public boolean isStrategyFMatch(StrategyFMatch match) {
+    return match != null && match.isHasSufficientData() && match.isMatched();
+  }
+
+  public boolean isStrategyFMarketBullish(
+      LocalDate signalDate, MultiTimeframeStrategyConfig config) {
+    return strategyFAnalyzer.marketAllows(signalDate, config);
+  }
+
+  public StrategyWMatch evaluateStrategyW(
+      String symbol, LocalDate signalDate, MultiTimeframeStrategyConfig config) {
+    return monthlyVolumeGated(
+        symbol,
+        signalDate,
+        sufficient ->
+            StrategyWMatch.builder()
+                .strategyName(StrategyWMatch.STRATEGY_NAME)
+                .symbol(symbol)
+                .hasSufficientData(sufficient)
+                .build(),
+        () -> strategyWAnalyzer.evaluate(symbol, signalDate, config));
+  }
+
+  public boolean isStrategyWMatch(StrategyWMatch match) {
+    return match != null && match.isHasSufficientData() && match.isMatched();
+  }
+
+  public StrategyLMatch evaluateStrategyL(
+      String symbol, LocalDate signalDate, StrategyLConfig config) {
+    return monthlyVolumeGated(
+        symbol,
+        signalDate,
+        sufficient ->
+            StrategyLMatch.builder()
+                .strategyName(StrategyLMatch.STRATEGY_NAME)
+                .symbol(symbol)
+                .hasSufficientData(sufficient)
+                .build(),
+        () -> strategyLAnalyzer.evaluate(symbol, signalDate, config));
+  }
+
+  public boolean isStrategyLMatch(StrategyLMatch match) {
+    return match != null && match.isHasSufficientData() && match.isMatched();
+  }
+
+  public StrategySMatch evaluateStrategyS(String symbol, LocalDate signalDate) {
+    return strategySAnalyzer.evaluate(symbol, signalDate);
+  }
+
+  public boolean passesStrategySMonthlyVolume(String symbol, LocalDate signalDate) {
+    return strategySAnalyzer.passesMonthlyVolume(symbol, signalDate);
+  }
+
+  public boolean isStrategySMatch(StrategySMatch match) {
+    return match != null && match.isHasSufficientData() && match.isMatched();
+  }
+
+  public StrategyAMatch evaluateStrategyA(String symbol, LocalDate asOf, TimeFrame timeFrame) {
+    return strategyAAnalyzer.evaluate(symbol, asOf, timeFrame);
+  }
+
+  public boolean isStrategyAMatch(StrategyAMatch match) {
+    return match != null && match.isHasSufficientData() && match.isMatched();
+  }
+
+  public boolean isEmaTurnMatch(EmaTurnMatch match) {
+    return match != null && match.isHasSufficientData() && match.isMatched();
   }
 
   public boolean isYearlyEligible(YearlyTrendResult yearly) {
@@ -129,6 +291,23 @@ public class MultiTimeframeTradingStrategy {
 
   public boolean hasMonthlyEntrySignal(MonthlyEntryResult entry) {
     return entry != null && entry.isHasSufficientData() && entry.isHasEntrySignal();
+  }
+
+  /**
+   * Runs the strategy only when the monthly volume filter passes. Otherwise returns {@code
+   * rejected}, called with whether the volume SMA10 could be computed.
+   */
+  private <T> T monthlyVolumeGated(
+      String symbol, LocalDate asOf, Function<Boolean, T> rejected, Supplier<T> evaluate) {
+    Long volumeSma = monthlyVolumeFilter.volumeSma10(symbol, asOf);
+    if (volumeSma == null || !MonthlyVolumeFilter.passed(volumeSma)) {
+      return rejected.apply(volumeSma != null);
+    }
+    return evaluate.get();
+  }
+
+  private static MonthlyEntryResult monthlyEntryRejected(String symbol, boolean sufficient) {
+    return MonthlyEntryResult.builder().symbol(symbol).hasSufficientData(sufficient).build();
   }
 
   private TradeSignal buildSignal(

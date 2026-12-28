@@ -1,26 +1,23 @@
 package com.equityseer;
 
-import com.equityseer.config.MultiTimeframeStrategyConfig;
 import com.equityseer.entity.stock.Stock;
-import com.equityseer.entity.trading.MonthlyEntryResult;
-import com.equityseer.entity.trading.QuarterlyTrendResult;
-import com.equityseer.entity.trading.YearlyTrendResult;
+import com.equityseer.entity.trading.StrategyAMatch;
+import com.equityseer.entity.trading.StrategySMatch;
 import com.equityseer.service.StockService;
-import com.equityseer.service.pricing.EntryPriceService;
-import com.equityseer.service.pricing.StopLossService;
-import com.equityseer.service.pricing.TargetService;
-import com.equityseer.service.scanner.ScannerService;
-import com.equityseer.service.scoring.ScoringService;
-import com.equityseer.service.stock.StockOHLCVService;
 import com.equityseer.service.trading.MultiTimeframeTradingStrategy;
-import com.equityseer.service.validation.ValidationService;
-import com.equityseer.type.MonthlyEntryStrategy;
+import com.equityseer.service.trading.StrategyWAnalyzer;
+import com.equityseer.type.TimeFrame;
 import com.equityseer.util.CompletedCandleSelector;
+import java.time.DayOfWeek;
 import java.time.LocalDate;
 import java.time.Month;
 import java.time.YearMonth;
+import java.time.temporal.TemporalAdjusters;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.CommandLineRunner;
@@ -30,194 +27,152 @@ import org.springframework.stereotype.Component;
 @Slf4j
 public class AppRunner implements CommandLineRunner {
 
-  @Autowired private ScannerService scannerService;
-
-  @Autowired private ScoringService scoringService;
-
-  @Autowired private ValidationService validationService;
-
-  @Autowired private EntryPriceService entryPriceService;
-
-  @Autowired private StopLossService stopLossService;
-
-  @Autowired private TargetService targetService;
-
-  @Autowired private StockOHLCVService stockOHLCVService;
+  private static final int SCAN_YEAR = 2026;
+  private static final int SCAN_MONTH = Month.FEBRUARY.getValue();
 
   @Autowired private StockService stockService;
 
   @Autowired private MultiTimeframeTradingStrategy multiTimeframeTradingStrategy;
 
-  record WickData(double upperWickPct, double lowerWickPct) {}
-
   @Override
-  public void run(String... args) throws Exception {
-    this.printMultiTimeframeSignals();
+  public void run(String... args) {
+    // this.printStrategySMonth(SCAN_YEAR, SCAN_MONTH);
+    this.printStrategyAMonth(SCAN_YEAR, SCAN_MONTH, TimeFrame.MONTHLY);
   }
 
-  private void printMultiTimeframeSignals() {
-    int year = 2026;
-    int month = Month.APRIL.getValue();
-
-    LocalDate signalDate = YearMonth.of(year, month).atEndOfMonth();
-    MultiTimeframeStrategyConfig config = MultiTimeframeStrategyConfig.builder().build();
-    List<Stock> universe = stockService.list();
-
-    log.info("Scanning {} stocks with modular filters on {}", universe.size(), signalDate);
-
-    List<YearlyTrendResult> yearlyEligible = collectYearlyEligible(universe, signalDate, config);
-    printYearlyEligible(signalDate, config, yearlyEligible);
-
-    List<QuarterlyTrendResult> quarterlyEligible =
-        collectQuarterlyEligible(yearlyEligible, signalDate, config);
-    printQuarterlyEligible(signalDate, config, yearlyEligible.size(), quarterlyEligible);
-
-    List<MonthlyEntryResult> monthlyMatches =
-        collectMonthlyMatches(quarterlyEligible, signalDate, config);
-    printMonthlyMatches(signalDate, quarterlyEligible.size(), monthlyMatches);
+  private void printStrategyAMonth(int year, int month, TimeFrame timeFrame) {
+    YearMonth yearMonth = YearMonth.of(year, month);
+    LocalDate asOf = yearMonth.atEndOfMonth();
+    List<StrategyAMatch> matches = new ArrayList<>();
+    for (Stock stock : scanUniverse()) {
+      try {
+        StrategyAMatch match =
+            multiTimeframeTradingStrategy.evaluateStrategyA(stock.getSymbol(), asOf, timeFrame);
+        if (multiTimeframeTradingStrategy.isStrategyAMatch(match)) {
+          matches.add(match);
+        }
+      } catch (Exception e) {
+        log.error("Error evaluating Strategy A for {}", stock.getSymbol(), e);
+      }
+    }
+    System.out.printf(
+        "%n=== STRATEGY A %s month %s (%d) ===%n", timeFrame, yearMonth, matches.size());
+    for (StrategyAMatch match : matches) {
+      System.out.printf(
+          "%s : volSma10=%d close=%.2f gain=%.2f%% confirm=%s vol=%s prevVol=%s reclaim=%s"
+              + " slope=%s supports=%s support=%.2f respects=%d%n",
+          match.getSymbol(),
+          match.getMonthlyVolumeSma10(),
+          match.getClose(),
+          match.getGainPct(),
+          match.getConfirmation(),
+          match.isCurrentVolumeAboveSma10(),
+          match.isPrevVolumeAboveSma10(),
+          match.isPrevEma5Reclaim(),
+          match.isPrevEma5SlopeChange(),
+          match.getSupports(),
+          match.getSupportPrice(),
+          match.getSupportRespects());
+    }
   }
 
-  private List<YearlyTrendResult> collectYearlyEligible(
-      List<Stock> universe, LocalDate signalDate, MultiTimeframeStrategyConfig config) {
-    List<YearlyTrendResult> eligible = new ArrayList<>();
+  private void printStrategySMonth(int year, int month) {
+    YearMonth yearMonth = YearMonth.of(year, month);
+    LocalDate weekEnd = yearMonth.atDay(1).with(TemporalAdjusters.nextOrSame(DayOfWeek.SUNDAY));
+    LocalDate monthEnd = yearMonth.atEndOfMonth();
+    List<Stock> universe = scanUniverse();
+    Map<LocalDate, List<Stock>> liquidByMonth = new HashMap<>();
+    Map<LocalDate, List<StrategySMatch>> results = new TreeMap<>();
+    while (!weekEnd.isAfter(monthEnd)) {
+      LocalDate currentWeekEnd = weekEnd;
+      LocalDate completedMonth = CompletedCandleSelector.completedMonthlyEnd(currentWeekEnd);
+      List<Stock> liquid =
+          liquidByMonth.computeIfAbsent(
+              completedMonth, ignored -> monthlyVolumeUniverse(currentWeekEnd, universe));
+      results.put(currentWeekEnd, scanStrategySWeek(currentWeekEnd, liquid));
+      weekEnd = weekEnd.plusWeeks(1);
+    }
+    printStrategySMonthResults(yearMonth, consolidateStrategySMatches(results));
+  }
+
+  private List<Stock> scanUniverse() {
+    List<Stock> universe = new ArrayList<>();
+    for (Stock stock : stockService.list()) {
+      if (!StrategyWAnalyzer.etfLike(stock.getSymbol(), stock.getName())) {
+        universe.add(stock);
+      }
+    }
+    log.info("Scan universe kept {} stocks after ETF filter", universe.size());
+    return universe;
+  }
+
+  private List<Stock> monthlyVolumeUniverse(LocalDate weekEnd, List<Stock> universe) {
+    List<Stock> liquid = new ArrayList<>();
+    for (Stock stock : universe) {
+      if (multiTimeframeTradingStrategy.passesStrategySMonthlyVolume(stock.getSymbol(), weekEnd)) {
+        liquid.add(stock);
+      }
+    }
+    System.out.printf(
+        "Strategy S monthly volume SMA10 > 10L kept %d of %d stocks for week ending %s%n",
+        liquid.size(), universe.size(), weekEnd);
+    return liquid;
+  }
+
+  private List<StrategySMatch> scanStrategySWeek(LocalDate weekEnd, List<Stock> universe) {
+    List<StrategySMatch> matches = new ArrayList<>();
     for (Stock stock : universe) {
       try {
-        YearlyTrendResult yearly =
-            multiTimeframeTradingStrategy.evaluateYearly(stock.getSymbol(), signalDate, config);
-        if (multiTimeframeTradingStrategy.isYearlyEligible(yearly)) {
-          eligible.add(yearly);
+        var match = multiTimeframeTradingStrategy.evaluateStrategyS(stock.getSymbol(), weekEnd);
+        if (multiTimeframeTradingStrategy.isStrategySMatch(match)) {
+          matches.add(match);
         }
       } catch (Exception e) {
-        log.error("Error evaluating yearly filter for {}", stock.getSymbol(), e);
-      }
-    }
-    return eligible;
-  }
-
-  private List<QuarterlyTrendResult> collectQuarterlyEligible(
-      List<YearlyTrendResult> yearlyEligible,
-      LocalDate signalDate,
-      MultiTimeframeStrategyConfig config) {
-    List<QuarterlyTrendResult> eligible = new ArrayList<>();
-    for (YearlyTrendResult yearly : yearlyEligible) {
-      try {
-        QuarterlyTrendResult quarterly =
-            multiTimeframeTradingStrategy.evaluateQuarterly(yearly.getSymbol(), signalDate, config);
-        if (multiTimeframeTradingStrategy.isQuarterlyEligible(quarterly)) {
-          eligible.add(quarterly);
-        }
-      } catch (Exception e) {
-        log.error("Error evaluating quarterly filter for {}", yearly.getSymbol(), e);
-      }
-    }
-    return eligible;
-  }
-
-  private List<MonthlyEntryResult> collectMonthlyMatches(
-      List<QuarterlyTrendResult> quarterlyEligible,
-      LocalDate signalDate,
-      MultiTimeframeStrategyConfig config) {
-    List<MonthlyEntryResult> matches = new ArrayList<>();
-    for (QuarterlyTrendResult quarterly : quarterlyEligible) {
-      try {
-        MonthlyEntryResult entry =
-            multiTimeframeTradingStrategy.evaluateMonthly(
-                quarterly.getSymbol(), signalDate, config);
-        if (multiTimeframeTradingStrategy.hasMonthlyEntrySignal(entry)) {
-          matches.add(entry);
-        }
-      } catch (Exception e) {
-        log.error("Error evaluating monthly strategies for {}", quarterly.getSymbol(), e);
+        log.error("Error evaluating Strategy S for {}", stock.getSymbol(), e);
       }
     }
     return matches;
   }
 
-  private void printYearlyEligible(
-      LocalDate signalDate,
-      MultiTimeframeStrategyConfig config,
-      List<YearlyTrendResult> yearlyEligible) {
-    LocalDate yearlyAsOf =
-        CompletedCandleSelector.completedYearlyEnd(
-            signalDate, config.isUseRunningHigherTimeframes());
+  private static Map<String, StrategySConsolidatedMatch> consolidateStrategySMatches(
+      Map<LocalDate, List<StrategySMatch>> results) {
+    Map<String, StrategySConsolidatedMatch> bySymbol = new TreeMap<>();
+    for (Map.Entry<LocalDate, List<StrategySMatch>> week : results.entrySet()) {
+      for (StrategySMatch match : week.getValue()) {
+        bySymbol
+            .computeIfAbsent(match.getSymbol(), ignored -> new StrategySConsolidatedMatch(match))
+            .weekEnds
+            .add(week.getKey());
+      }
+    }
+    return bySymbol;
+  }
+
+  private void printStrategySMonthResults(
+      YearMonth yearMonth, Map<String, StrategySConsolidatedMatch> results) {
     System.out.printf(
-        "%n=== YEARLY ELIGIBLE (%d) as of %s ===%n", yearlyEligible.size(), yearlyAsOf);
-    for (YearlyTrendResult yearly : yearlyEligible) {
+        "%n=== STRATEGY S month %s CONSOLIDATED (%d) ===%n", yearMonth, results.size());
+    for (StrategySConsolidatedMatch match : results.values()) {
       System.out.printf(
-          "%s : year=%s close=%.2f EMA5=%.2f EMA20=%.2f slope=%.2f%%%n",
-          yearly.getSymbol(),
-          yearly.getYear(),
-          yearly.getClose(),
-          yearly.getCurrentEma5(),
-          yearly.getCurrentEma20(),
-          yearly.getEmaSlope());
+          "%s : weeks=%s volSma10=%d support=%.2f respects=%d reclaim=%s slope=%s"
+              + " breakout=%s post=true%n",
+          match.first.getSymbol(),
+          match.weekEnds,
+          match.first.getMonthlyVolumeSma10(),
+          match.first.getHorizontalSupport(),
+          match.first.getHorizontalSupportRespects(),
+          match.first.isEma5Reclaim(),
+          match.first.isEma5SlopeChange(),
+          match.first.isCloseAbovePrevWeekHigh());
     }
   }
 
-  private void printQuarterlyEligible(
-      LocalDate signalDate,
-      MultiTimeframeStrategyConfig config,
-      int yearlyCount,
-      List<QuarterlyTrendResult> quarterlyEligible) {
-    LocalDate quarterlyAsOf =
-        CompletedCandleSelector.completedQuarterlyEnd(
-            signalDate, config.isUseRunningHigherTimeframes());
-    System.out.printf(
-        "%n=== QUARTERLY ELIGIBLE (%d of %d yearly) as of %s ===%n",
-        quarterlyEligible.size(), yearlyCount, quarterlyAsOf);
-    for (QuarterlyTrendResult quarterly : quarterlyEligible) {
-      System.out.printf(
-          "%s : quarter=%s close=%.2f EMA5=%.2f EMA20=%.2f slope=%.2f%% ADX=%.2f%n",
-          quarterly.getSymbol(),
-          quarterly.getQuarter(),
-          quarterly.getClose(),
-          quarterly.getCurrentEma5(),
-          quarterly.getCurrentEma20(),
-          quarterly.getEmaSlope(),
-          quarterly.getCurrentAdx());
-    }
-  }
+  private static final class StrategySConsolidatedMatch {
+    private final StrategySMatch first;
+    private final List<LocalDate> weekEnds = new ArrayList<>();
 
-  private void printMonthlyMatches(
-      LocalDate signalDate, int quarterlyCount, List<MonthlyEntryResult> monthlyMatches) {
-    LocalDate monthlyAsOf = CompletedCandleSelector.completedMonthlyEnd(signalDate);
-    System.out.printf(
-        "%n=== MONTHLY STRATEGY MATCHES (%d of %d quarterly) as of %s ===%n",
-        monthlyMatches.size(), quarterlyCount, monthlyAsOf);
-    printStrategyGroup(
-        "Strategy A / EMA bullish crossover",
-        MonthlyEntryStrategy.EMA_BULLISH_CROSSOVER,
-        monthlyMatches);
-    printStrategyGroup(
-        "Strategy B / bullish reversal", MonthlyEntryStrategy.BULLISH_REVERSAL, monthlyMatches);
-    printStrategyGroup(
-        "Strategy C / bullish continuation",
-        MonthlyEntryStrategy.BULLISH_CONTINUATION,
-        monthlyMatches);
-  }
-
-  private void printStrategyGroup(
-      String title, MonthlyEntryStrategy strategy, List<MonthlyEntryResult> monthlyMatches) {
-    List<MonthlyEntryResult> group =
-        monthlyMatches.stream()
-            .filter(
-                entry ->
-                    entry.getTriggeredStrategies() != null
-                        && entry.getTriggeredStrategies().contains(strategy))
-            .toList();
-    System.out.printf("%n--- %s (%d) ---%n", title, group.size());
-    for (MonthlyEntryResult entry : group) {
-      System.out.printf(
-          "%s : month=%s close=%.2f open=%.2f EMA5=%.2f EMA20=%.2f slope=%.2f%% green=%s strategies=%s%n",
-          entry.getSymbol(),
-          entry.getMonth(),
-          entry.getCurClose(),
-          entry.getCurOpen(),
-          entry.getCurEma5(),
-          entry.getCurEma20(),
-          entry.getEmaSlope(),
-          entry.isGreenCandle(),
-          entry.getTriggeredStrategies());
+    private StrategySConsolidatedMatch(StrategySMatch first) {
+      this.first = first;
     }
   }
 }

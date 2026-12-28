@@ -1,8 +1,11 @@
 package com.equityseer.util;
 
+import com.equityseer.type.TimeFrame;
+import java.time.DayOfWeek;
 import java.time.LocalDate;
 import java.time.Month;
 import java.time.YearMonth;
+import java.time.temporal.TemporalAdjusters;
 import lombok.experimental.UtilityClass;
 
 /**
@@ -11,6 +14,35 @@ import lombok.experimental.UtilityClass;
  */
 @UtilityClass
 public class CompletedCandleSelector {
+
+  /**
+   * End of the first week of the month after the monthly signal. A month that starts on Saturday or
+   * Sunday uses the following Monday-Sunday week.
+   */
+  public static LocalDate firstConfirmationWeekEnd(LocalDate monthlySignalDate) {
+    LocalDate firstOfNextMonth = YearMonth.from(monthlySignalDate).plusMonths(1).atDay(1);
+    LocalDate weekMonday =
+        firstOfNextMonth.getDayOfWeek().getValue() >= DayOfWeek.SATURDAY.getValue()
+            ? firstOfNextMonth.with(TemporalAdjusters.next(DayOfWeek.MONDAY))
+            : firstOfNextMonth.with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY));
+    return weekMonday.plusDays(6);
+  }
+
+  /** End date of the last completed candle of {@code timeFrame}; DAILY uses the as-of date. */
+  public static LocalDate completedEnd(TimeFrame timeFrame, LocalDate asOfDate) {
+    return switch (timeFrame) {
+      case DAILY -> asOfDate;
+      case WEEKLY -> completedWeeklyEnd(asOfDate);
+      case MONTHLY -> completedMonthlyEnd(asOfDate);
+      case QUARTERLY -> completedQuarterlyEnd(asOfDate, false);
+      case YEARLY -> completedYearlyEnd(asOfDate, false);
+    };
+  }
+
+  /** Last completed Sunday on or before the as-of date. Weekly candles start on Monday. */
+  public static LocalDate completedWeeklyEnd(LocalDate asOfDate) {
+    return asOfDate.with(TemporalAdjusters.previousOrSame(DayOfWeek.SUNDAY));
+  }
 
   public static LocalDate completedMonthlyEnd(LocalDate asOfDate) {
     YearMonth yearMonth = YearMonth.from(asOfDate);

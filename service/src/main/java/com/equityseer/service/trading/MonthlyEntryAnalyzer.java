@@ -21,8 +21,12 @@ import org.springframework.stereotype.Service;
 @RequiredArgsConstructor
 public class MonthlyEntryAnalyzer {
 
+  private static final double STRATEGY_D_MAX_MONTHLY_GAIN_PCT = 20.0;
+  private static final double STRATEGY_D_MIN_CLOSE_ABOVE_EMA5_PCT = 2.5;
+
   private final StockOHLCVService stockOHLCVService;
   private final TechnicalAnalysisService technicalAnalysisService;
+  private final MonthlyTurnoverFilter monthlyTurnoverFilter;
 
   /**
    * Analyze monthly entry signals for a given date.
@@ -58,6 +62,9 @@ public class MonthlyEntryAnalyzer {
     Set<MonthlyEntryStrategy> triggeredStrategies =
         evaluateStrategies(
             indicators, curClose, curOpen, prevClose, prevOpen, emaSlope, isGreenCandle, config);
+    if (!monthlyTurnoverFilter.hasMinimumMonthlyTurnover(symbol, monthlyData)) {
+      triggeredStrategies = Set.of();
+    }
 
     return MonthlyEntryResult.builder()
         .symbol(symbol)
@@ -75,6 +82,72 @@ public class MonthlyEntryAnalyzer {
         .isGreenCandle(isGreenCandle)
         .triggeredStrategies(triggeredStrategies)
         .hasEntrySignal(!triggeredStrategies.isEmpty())
+        .hasSufficientData(true)
+        .build();
+  }
+
+  /**
+   * Analyze Strategy D on monthly candles.
+   *
+   * <p>Yearly and quarterly filters are applied by the caller. This path does not change Strategy
+   * A/B/C evaluation.
+   */
+  public MonthlyEntryResult analyzeStrategyD(
+      String symbol, LocalDate signalDate, MultiTimeframeStrategyConfig config) {
+
+    List<StockOHLCV> monthlyData =
+        stockOHLCVService.get(symbol, TimeFrame.MONTHLY, config.getMonthlyFetchCount(), signalDate);
+    if (monthlyData == null || monthlyData.size() < 3) {
+      return MonthlyEntryResult.insufficientData();
+    }
+
+    MonthlyIndicators indicators = loadIndicators(symbol, monthlyData, config);
+    if (indicators == null) {
+      return MonthlyEntryResult.insufficientData();
+    }
+
+    StockOHLCV currentMonth = monthlyData.get(0);
+    StockOHLCV previousMonth = monthlyData.get(1);
+    StockOHLCV previousPreviousMonth = monthlyData.get(2);
+    double curClose = currentMonth.getClose().doubleValue();
+    double curOpen = currentMonth.getOpen().doubleValue();
+    double prevClose = previousMonth.getClose().doubleValue();
+    double prevOpen = previousMonth.getOpen().doubleValue();
+    double prevPrevClose = previousPreviousMonth.getClose().doubleValue();
+    double prevPrevOpen = previousPreviousMonth.getOpen().doubleValue();
+
+    boolean matched =
+        evaluateStrategyD(
+                indicators.curEma5,
+                indicators.prevEma5,
+                curClose,
+                prevClose,
+                prevOpen,
+                prevPrevClose,
+                prevPrevOpen)
+            && monthlyTurnoverFilter.hasMinimumMonthlyTurnover(symbol, monthlyData);
+
+    Set<MonthlyEntryStrategy> triggeredStrategies = new HashSet<>();
+    if (matched) {
+      triggeredStrategies.add(MonthlyEntryStrategy.EMA5_RECLAIM);
+    }
+
+    return MonthlyEntryResult.builder()
+        .symbol(symbol)
+        .signalDate(signalDate)
+        .month(currentMonth.getDate())
+        .curClose(curClose)
+        .curOpen(curOpen)
+        .prevClose(prevClose)
+        .prevOpen(prevOpen)
+        .curEma5(indicators.curEma5)
+        .curEma20(indicators.curEma20)
+        .prevEma5(indicators.prevEma5)
+        .prevEma20(indicators.prevEma20)
+        .emaSlope(calculateEmaSlope(indicators.curEma5, indicators.prevEma5))
+        .isGreenCandle(curClose > curOpen)
+        .triggeredStrategies(triggeredStrategies)
+        .hasEntrySignal(matched)
         .hasSufficientData(true)
         .build();
   }
@@ -127,8 +200,8 @@ public class MonthlyEntryAnalyzer {
   /**
    * Strategy A: EMA 5 crosses above EMA 20.
    *
-   * <p>Conditions: previous EMA 5 &lt;= previous EMA 20, current EMA 5 &gt; current EMA 20, and
-   * current close &gt; current EMA 5.
+   * <p>Conditions: previous EMA 5 &lt;= previous EMA 20, current EMA 5 &gt; current EMA 20, current
+   * close &gt; current EMA 5, and previous EMA 5 &lt; previous EMA 50.
    */
   boolean evaluateStrategyA(
       MonthlyIndicators indicators,
@@ -139,6 +212,9 @@ public class MonthlyEntryAnalyzer {
     boolean crossed =
         indicators.prevEma5 <= indicators.prevEma20 && indicators.curEma5 > indicators.curEma20;
     if (!crossed || curClose <= indicators.curEma5) {
+      return false;
+    }
+    if (indicators.ema50 == null || indicators.prevEma5 >= indicators.ema50.previous()) {
       return false;
     }
     if (config.isRequireGreenCandleForCrossover() && !isGreenCandle) {
@@ -190,6 +266,34 @@ public class MonthlyEntryAnalyzer {
       return false;
     }
     return !config.isRequireEmaSlopePositiveForContinuation() || emaSlope > 0;
+  }
+
+  /**
+   * Strategy D: monthly EMA 5 reclaim.
+   *
+   * <p>Conditions: monthly gain &lt; 20%, close above EMA 5, previous close below previous EMA 5,
+   * previous candle red or the candle before that red, and close more than 2.5% above EMA 5.
+   */
+  boolean evaluateStrategyD(
+      double curEma5,
+      double prevEma5,
+      double curClose,
+      double prevClose,
+      double prevOpen,
+      double prevPrevClose,
+      double prevPrevOpen) {
+    if (prevClose == 0.0 || curEma5 <= 0.0) {
+      return false;
+    }
+    double monthlyGainPct = ((curClose - prevClose) / prevClose) * 100.0;
+    double closeAboveEma5Pct = ((curClose - curEma5) / curEma5) * 100.0;
+    boolean prevRed = prevClose < prevOpen;
+    boolean prevPrevRed = prevPrevClose < prevPrevOpen;
+    return monthlyGainPct < STRATEGY_D_MAX_MONTHLY_GAIN_PCT
+        && curClose > curEma5
+        && prevClose < prevEma5
+        && (prevRed || prevPrevRed)
+        && closeAboveEma5Pct > STRATEGY_D_MIN_CLOSE_ABOVE_EMA5_PCT;
   }
 
   private static boolean reclaimedAnyLevel(
