@@ -28,6 +28,26 @@ class ResistanceAnalyzerTest {
     assertThat(result.valid()).isTrue();
     assertThat(result.resistance()).isEqualTo(99);
     assertThat(result.respectCount()).isEqualTo(3);
+    assertThat(result.flipCount()).isZero();
+  }
+
+  @Test
+  void popAndRejectPairInSeedDoesNotHideLowerHigh() {
+    List<StockOHLCV> candles =
+        List.of(
+            candle(0, 90, 92, 80, 82),
+            touch(1, 99),
+            quiet(2),
+            touch(3, 99.5),
+            candle(4, 92, 112, 91, 110),
+            candle(5, 111, 112, 88, 90),
+            touch(6, 100));
+
+    ResistanceFilterResult result = analyzer.horizontalResistanceInWindow(candles);
+
+    assertThat(result.valid()).isTrue();
+    assertThat(result.resistance()).isEqualTo(99.5);
+    assertThat(result.respectCount()).isEqualTo(4);
   }
 
   @Test
@@ -90,6 +110,30 @@ class ResistanceAnalyzerTest {
   }
 
   @Test
+  void validWithTwoTouchesThreeCandlesApart() {
+    List<StockOHLCV> candles =
+        List.of(
+            candle(0, 90, 92, 80, 82), touch(1, 100), quiet(2), quiet(3), quiet(4), touch(5, 99.5));
+
+    ResistanceFilterResult result = analyzer.horizontalResistanceInWindow(candles);
+
+    assertThat(result.valid()).isTrue();
+    assertThat(result.resistance()).isEqualTo(99.5);
+    assertThat(result.respectCount()).isEqualTo(2);
+  }
+
+  @Test
+  void invalidWithTwoTouchesOnlyTwoCandlesApart() {
+    List<StockOHLCV> candles =
+        List.of(candle(0, 90, 92, 80, 82), touch(1, 100), quiet(2), quiet(3), touch(4, 99.5));
+
+    ResistanceFilterResult result = analyzer.horizontalResistanceInWindow(candles);
+
+    assertThat(result.valid()).isFalse();
+    assertThat(result.respectCount()).isEqualTo(2);
+  }
+
+  @Test
   void greenCloseAboveThenRedCloseBelowCountsAsRejection() {
     List<StockOHLCV> candles =
         seeded(candle(2, 96, 103, 95, 102), candle(3, 97, 97.2, 90, 92), quiet(4));
@@ -112,15 +156,69 @@ class ResistanceAnalyzerTest {
   }
 
   @Test
-  void invalidWhenCloseAboveLineIsNotGreenThenRedRejection() {
-    List<StockOHLCV> redAbove = seeded(candle(2, 103, 104, 98, 101), quiet(3), quiet(4));
-    List<StockOHLCV> greenThenGreen =
-        seeded(candle(2, 96, 103, 95, 102), candle(3, 90, 98, 89, 94), quiet(4));
+  void touchesBeforeLastBreakDoNotCount() {
+    List<StockOHLCV> candles =
+        List.of(
+            candle(0, 90, 92, 80, 82),
+            touch(1, 99.5),
+            candle(2, 103, 104, 98, 101),
+            candle(3, 101, 102, 88, 90),
+            quiet(4),
+            quiet(5),
+            touch(6, 99),
+            quiet(7),
+            touch(8, 100));
 
-    assertThat(analyzer.horizontalResistanceInWindow(redAbove).reason())
-        .isEqualTo("close above resistance");
-    assertThat(analyzer.horizontalResistanceInWindow(greenThenGreen).reason())
-        .isEqualTo("close above resistance");
+    ResistanceFilterResult result = analyzer.horizontalResistanceInWindow(candles);
+
+    assertThat(result.valid()).isFalse();
+    assertThat(result.resistance()).isEqualTo(99);
+    assertThat(result.respectCount()).isEqualTo(2);
+  }
+
+  @Test
+  void resistanceBrokenEarlierIsRescoredFromLaterRejection() {
+    List<StockOHLCV> candles =
+        List.of(
+            candle(0, 90, 92, 80, 82),
+            candle(1, 112, 113, 100, 108),
+            candle(2, 108, 109, 88, 90),
+            touch(3, 99.5),
+            quiet(4),
+            touch(5, 99),
+            quiet(6),
+            touch(7, 100));
+
+    ResistanceFilterResult result = analyzer.horizontalResistanceInWindow(candles);
+
+    assertThat(result.valid()).isTrue();
+    assertThat(result.resistance()).isEqualTo(99);
+    assertThat(result.respectCount()).isEqualTo(3);
+    assertThat(result.flipCount()).isZero();
+  }
+
+  @Test
+  void flipCountIsTouchCountOfSupportBeforeBreakdown() {
+    List<StockOHLCV> candles =
+        List.of(
+            candle(0, 104, 106, 100, 105),
+            candle(1, 104, 106, 104, 105),
+            candle(2, 104, 106, 99.5, 105),
+            candle(3, 104, 106, 104, 105),
+            candle(4, 104, 106, 99.8, 105),
+            candle(5, 104, 105, 88, 90),
+            touch(6, 99.5),
+            quiet(7),
+            touch(8, 99),
+            quiet(9),
+            touch(10, 100));
+
+    ResistanceFilterResult result = analyzer.horizontalResistanceInWindow(candles);
+
+    assertThat(result.valid()).isTrue();
+    assertThat(result.resistance()).isEqualTo(99);
+    assertThat(result.respectCount()).isEqualTo(3);
+    assertThat(result.flipCount()).isEqualTo(3);
   }
 
   @Test
@@ -176,6 +274,31 @@ class ResistanceAnalyzerTest {
   }
 
   @Test
+  void steppedBackResistanceCountsTouchesAfterItsWindow() {
+    List<StockOHLCV> candles =
+        List.of(
+            candle(0, 90, 92, 80, 82),
+            candle(1, 94, 100, 90, 95),
+            quiet(2),
+            quiet(3),
+            quiet(4),
+            candle(5, 94, 110, 90, 95),
+            quiet(6),
+            candle(7, 94, 106, 90, 95),
+            quiet(8),
+            quiet(9),
+            quiet(10),
+            quiet(11));
+
+    ResistanceFilterResult result = analyzer.horizontalResistance(candles);
+
+    assertThat(analyzer.horizontalResistanceInWindow(candles).valid()).isFalse();
+    assertThat(result.valid()).isTrue();
+    assertThat(result.resistance()).isEqualTo(100);
+    assertThat(result.respectCount()).isEqualTo(3);
+  }
+
+  @Test
   void skipsEarlierResistanceBrokenByLaterCandles() {
     List<StockOHLCV> candles = new ArrayList<>(seeded(touch(2, 99.5), quiet(3), quiet(4)));
     candles.add(quiet(9));
@@ -191,7 +314,7 @@ class ResistanceAnalyzerTest {
   @Test
   void horizontalResistanceBySymbolReadsCompletedCandlesOfTimeFrame() {
     StockOHLCVService ohlcv = mock(StockOHLCVService.class);
-    when(ohlcv.get("TCS", TimeFrame.WEEKLY, 41, LocalDate.of(2026, 11, 15)))
+    when(ohlcv.getAdjusted("TCS", TimeFrame.WEEKLY, 41, LocalDate.of(2026, 11, 15)))
         .thenReturn(seeded(touch(2, 99.5), quiet(3), quiet(4)));
 
     ResistanceFilterResult result =

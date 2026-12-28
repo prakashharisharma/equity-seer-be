@@ -1,6 +1,7 @@
 package com.equityseer.service.technical;
 
 import com.equityseer.entity.stock.StockOHLCV;
+import com.equityseer.modal.ResistanceFilterResult;
 import com.equityseer.modal.SupportFilterResult;
 import com.equityseer.modal.TechnicalIndicator;
 import com.equityseer.service.stock.StockOHLCVService;
@@ -23,15 +24,18 @@ import org.springframework.stereotype.Service;
  * any timeframe.
  *
  * <p>Horizontal ({@link #horizontalSupport}): among the last 4 completed candles, take the lows
- * that sit below the lowest body of those 4 candles (the minimum of their opens and closes). The
- * support line is the highest of those lows; the touch limit is the line plus 1.7%. Over the last
- * 20 candles, starting from the first candle that closes above the line, a candle respects the
- * support when it closes above the line and either opened at or above the line with its low at or
- * below the touch limit, or follows a red candle that opened above the line and closed below it. A
- * candle that opens below the line and closes above it is a breakout, not a respect. Any close
- * below the line invalidates the support unless that candle is red and the next candle is green and
- * closes back above the line. Every respecting candle counts, adjacent or not, and a valid support
- * needs at least 3 respects.
+ * that sit below the bodies (opens and closes) of those 4 candles, ignoring a red candle that
+ * closed below the low and the green candle after it that closed back above. The support line is
+ * the highest of those lows; the touch limit is the line plus 1.7%. A close below the line breaks
+ * the support unless that candle is red and the next candle is green and closes back above the
+ * line. Over the last 20 candles, starting from the first close above the line after the last
+ * break, a candle respects the support when it closes above the line and either opened at or above
+ * the line with its low at or below the touch limit, or follows a red candle that opened above the
+ * line and closed below it. A candle that opens below the line and closes above it is a breakout,
+ * not a respect. Every respecting candle counts, adjacent or not, and a valid support needs at
+ * least 3 respects, or exactly 2 with at least 3 candles between them. The flip count is the
+ * respect count of the horizontal resistance in place just before the breakout candle above the
+ * line; it does not affect validity.
  *
  * <p>Moving average ({@link #maSupport}): checks EMA20, EMA50, SMA100, or SMA200 over the last 36
  * candles, comparing each candle with the average on its own date and using a 1.0% zone around it.
@@ -50,6 +54,7 @@ public class SupportAnalyzer {
   static final int HORIZONTAL_SEED_CANDLES = 4;
   static final double HORIZONTAL_TOUCH_PCT = 1.7;
   static final int HORIZONTAL_MAX_STEP_BACK = 20;
+  static final int HORIZONTAL_PAIR_MIN_GAP = 3;
 
   private final StockOHLCVService stockOHLCVService;
   private final TechnicalAnalysisService technicalAnalysisService;
@@ -59,17 +64,29 @@ public class SupportAnalyzer {
     LocalDate end = CompletedCandleSelector.completedEnd(timeFrame, asOf);
     log.debug("{} horizontal {} as of {} uses candles up to {}", symbol, timeFrame, asOf, end);
     int count = HORIZONTAL_LOOKBACK + HORIZONTAL_MAX_STEP_BACK + 1;
-    return horizontalSupport(stockOHLCVService.get(symbol, timeFrame, count, end));
+    return horizontalSupport(stockOHLCVService.getAdjusted(symbol, timeFrame, count, end));
   }
 
   /**
    * Horizontal support from completed candles of any single timeframe, in any order. When the
-   * latest window has no valid support, steps back one candle at a time, up to 20 times, and
-   * returns the first valid support that the candles after its window have not broken. Returns the
+   * latest window has no valid support, steps back one candle at a time, up to 20 times, draws the
+   * line from the earlier window, and returns the first support that the candles after its window
+   * have not broken and that is valid with touches counted through the latest candle. Returns the
    * latest window's result when no earlier window qualifies.
    */
   public SupportFilterResult horizontalSupport(List<StockOHLCV> candles) {
-    List<StockOHLCV> ordered = chronological(candles);
+    return stepBack(chronological(candles), true);
+  }
+
+  /**
+   * Horizontal support with step-back on chronological candles, without logging and with a flip
+   * count of 0. Used by {@link ResistanceAnalyzer} for its flip count.
+   */
+  static SupportFilterResult quietHorizontalSupport(List<StockOHLCV> ordered) {
+    return stepBack(ordered, false);
+  }
+
+  private static SupportFilterResult stepBack(List<StockOHLCV> ordered, boolean report) {
     String symbol = ordered.isEmpty() ? "" : ordered.get(0).getSymbol();
     SupportFilterResult newest = null;
     for (int step = 0; step <= HORIZONTAL_MAX_STEP_BACK; step++) {
@@ -77,101 +94,155 @@ public class SupportAnalyzer {
       if (step > 0 && end < HORIZONTAL_SEED_CANDLES) {
         break;
       }
+      List<StockOHLCV> later = ordered.subList(end, ordered.size());
       SupportFilterResult result =
-          evaluateHorizontal(symbol, latest(ordered.subList(0, end), HORIZONTAL_LOOKBACK));
-      if (result.valid()
-          && holdsAfter(symbol, ordered.subList(end, ordered.size()), result.support())) {
-        log.debug("{} horizontal result, stepped back {}: {}", symbol, step, result);
+          evaluateHorizontal(symbol, ordered.subList(0, end), later, report);
+      if (result.valid() && holdsAfter(symbol, later, result.support(), report)) {
+        if (report) {
+          log.debug("{} horizontal result, stepped back {}: {}", symbol, step, result);
+        }
         return result;
       }
       newest = newest == null ? result : newest;
     }
-    log.debug("{} horizontal result: {}", symbol, newest);
+    if (report) {
+      log.debug("{} horizontal result: {}", symbol, newest);
+    }
     return newest;
   }
 
   /** Horizontal support on the latest 20 candles only, without stepping back. */
   SupportFilterResult horizontalSupportInWindow(List<StockOHLCV> candles) {
     List<StockOHLCV> window = latest(chronological(candles), HORIZONTAL_LOOKBACK);
-    return evaluateHorizontal(window.isEmpty() ? "" : window.get(0).getSymbol(), window);
+    return evaluateHorizontal(
+        window.isEmpty() ? "" : window.get(0).getSymbol(), window, List.of(), true);
   }
 
-  private static boolean holdsAfter(String symbol, List<StockOHLCV> later, double line) {
+  private static boolean holdsAfter(
+      String symbol, List<StockOHLCV> later, double line, boolean report) {
     for (int i = 0; i < later.size(); i++) {
       if (closeOf(later.get(i)) < line && !recoveredAbove(later, i, line)) {
-        log.debug(
-            "{} support {} broken later by close {} on {}",
-            symbol,
-            price(line),
-            price(closeOf(later.get(i))),
-            dateOf(later, i));
+        if (report) {
+          log.debug(
+              "{} support {} broken later by close {} on {}",
+              symbol,
+              price(line),
+              price(closeOf(later.get(i))),
+              dateOf(later, i));
+        }
         return false;
       }
     }
     return true;
   }
 
-  private static SupportFilterResult evaluateHorizontal(String symbol, List<StockOHLCV> window) {
+  private static SupportFilterResult evaluateHorizontal(
+      String symbol, List<StockOHLCV> history, List<StockOHLCV> later, boolean report) {
+    List<StockOHLCV> window = latest(history, HORIZONTAL_LOOKBACK);
     List<StockOHLCV> seed = latest(window, HORIZONTAL_SEED_CANDLES);
-    double lowestBody = lowestBody(seed);
-    List<Double> seedLows = lowsBelow(seed, lowestBody);
-    logSeed(symbol, window, seed, lowestBody, seedLows);
-    if (seedLows.isEmpty()) {
+    double line = seedLine(window, seed.size());
+    if (report) {
+      logSeed(symbol, window, seed, line);
+    }
+    if (Double.isNaN(line)) {
       return SupportFilterResult.invalid(0.0, 0, "no low below lowest body in last 4");
     }
-    double line = seedLows.get(0);
     double touchLimit = line * (1.0 + HORIZONTAL_TOUCH_PCT / 100.0);
-    int start = firstCloseAbove(window, line);
+    int lastBreak = lastBreakBelow(window, line);
+    int start = firstCloseAbove(window, line, lastBreak + 1);
+    if (report) {
+      logLine(symbol, window, line, touchLimit, lastBreak, start);
+    }
+    if (start < 0) {
+      return SupportFilterResult.invalid(line, 0, "no close above support");
+    }
+    List<StockOHLCV> scored = new ArrayList<>(window.subList(start, window.size()));
+    scored.addAll(later);
+    List<Integer> touches = touchIndices(scored, line, touchLimit);
+    if (report) {
+      log.debug("{} touches: {}", symbol, describeTouches(scored, touches));
+    }
+    int offset = history.size() - window.size();
+    int flipCount = report ? flipCount(symbol, history, offset + start, line) : 0;
+    int respectCount = touches.size();
+    if (respectCount < MIN_RESPECT_COUNT && !isSpacedPair(touches)) {
+      return SupportFilterResult.invalid(line, respectCount, "respect count below 3")
+          .withFlipCount(flipCount);
+    }
+    return SupportFilterResult.valid(line, respectCount).withFlipCount(flipCount);
+  }
+
+  private static boolean isSpacedPair(List<Integer> touches) {
+    return touches.size() == 2 && touches.get(1) - touches.get(0) - 1 >= HORIZONTAL_PAIR_MIN_GAP;
+  }
+
+  /**
+   * Respect count of the resistance in place when the support line was broken out. Traverses back
+   * from the first close above the line to the breakout candle, the close above that follows a
+   * close at or below the line, and checks horizontal resistance on the candles before it. Returns
+   * 0 when the candles start above the line or the breakout candle does not close above that
+   * resistance.
+   */
+  private static int flipCount(String symbol, List<StockOHLCV> history, int start, double line) {
+    int breakout = start;
+    while (breakout > 0 && closeOf(history.get(breakout - 1)) > line) {
+      breakout--;
+    }
+    if (breakout == 0) {
+      log.debug("{} support flips: no breakout above {} found", symbol, price(line));
+      return 0;
+    }
+    ResistanceFilterResult prior =
+        ResistanceAnalyzer.quietHorizontalResistance(history.subList(0, breakout));
+    boolean broken = closeOf(history.get(breakout)) > prior.resistance();
+    log.debug(
+        "{} support flips: breakout on {} close {} {} prior resistance {} with {} touches",
+        symbol,
+        dateOf(history, breakout),
+        price(closeOf(history.get(breakout))),
+        broken ? "above" : "not above",
+        price(prior.resistance()),
+        prior.respectCount());
+    return broken ? prior.respectCount() : 0;
+  }
+
+  private static void logLine(
+      String symbol,
+      List<StockOHLCV> window,
+      double line,
+      double touchLimit,
+      int lastBreak,
+      int start) {
+    if (lastBreak >= 0) {
+      log.debug(
+          "{} last broken by close {} on {}",
+          symbol,
+          price(closeOf(window.get(lastBreak))),
+          dateOf(window, lastBreak));
+    }
     log.debug(
         "{} support={} threshold={} zone={} scoringFrom={}",
         symbol,
         price(line),
         price(line),
         price(touchLimit),
-        start < 0 ? "none" : window.get(start).getDate());
-    if (start < 0) {
-      return SupportFilterResult.invalid(line, 0, "no close above support");
-    }
-    List<StockOHLCV> scored = window.subList(start, window.size());
-    for (int i = 0; i < scored.size(); i++) {
-      if (closeOf(scored.get(i)) < line && !recoveredAbove(scored, i, line)) {
-        log.debug(
-            "{} broken by close {} on {}",
-            symbol,
-            price(closeOf(scored.get(i))),
-            dateOf(scored, i));
-        return SupportFilterResult.invalid(line, 0, "close below support");
-      }
-    }
-    List<Integer> touches = touchIndices(scored, line, touchLimit);
-    if (log.isDebugEnabled()) {
-      log.debug("{} touches: {}", symbol, describeTouches(scored, touches));
-    }
-    int respectCount = touches.size();
-    if (respectCount < MIN_RESPECT_COUNT) {
-      return SupportFilterResult.invalid(line, respectCount, "respect count below 3");
-    }
-    return SupportFilterResult.valid(line, respectCount);
+        start < 0 ? "none" : dateOf(window, start));
   }
 
   private static void logSeed(
-      String symbol,
-      List<StockOHLCV> window,
-      List<StockOHLCV> seed,
-      double lowestBody,
-      List<Double> seedLows) {
+      String symbol, List<StockOHLCV> window, List<StockOHLCV> seed, double line) {
     if (!log.isDebugEnabled() || window.isEmpty()) {
       return;
     }
     log.debug(
-        "{} horizontal window {}..{} seed {}..{} lowestBody={} lowsBelowBody={}",
+        "{} horizontal window {}..{} seed {}..{} lows={} line={}",
         symbol,
         dateOf(window, 0),
         dateOf(window, window.size() - 1),
         dateOf(seed, 0),
         dateOf(seed, seed.size() - 1),
-        price(lowestBody),
-        seedLows.stream().map(SupportAnalyzer::price).toList());
+        seed.stream().map(candle -> price(lowOf(candle))).toList(),
+        Double.isNaN(line) ? "none" : price(line));
   }
 
   private static List<String> describeTouches(List<StockOHLCV> scored, List<Integer> touches) {
@@ -229,27 +300,57 @@ public class SupportAnalyzer {
     return evaluateLevels(latest(withLine, LOOKBACK), candle -> line.get(candle.getDate()));
   }
 
-  private static double lowestBody(List<StockOHLCV> seed) {
-    double lowestBody = Double.MAX_VALUE;
-    for (StockOHLCV candle : seed) {
-      lowestBody = Math.min(lowestBody, Math.min(openOf(candle), closeOf(candle)));
-    }
-    return lowestBody;
-  }
-
-  private static List<Double> lowsBelow(List<StockOHLCV> seed, double lowestBody) {
+  /**
+   * Highest low of the last {@code seedSize} candles in {@code window} that sits below every body
+   * among them, ignoring a red candle that closed below that low and the green candle after it that
+   * closed back above. NaN when no low qualifies.
+   */
+  private static double seedLine(List<StockOHLCV> window, int seedSize) {
+    int from = window.size() - seedSize;
     List<Double> lows = new ArrayList<>();
-    for (StockOHLCV candle : seed) {
-      if (lowOf(candle) < lowestBody) {
-        lows.add(lowOf(candle));
-      }
+    for (int i = from; i < window.size(); i++) {
+      lows.add(lowOf(window.get(i)));
     }
     lows.sort(Comparator.reverseOrder());
-    return lows;
+    for (double low : lows) {
+      if (clearsBodies(window, from, low)) {
+        return low;
+      }
+    }
+    return Double.NaN;
   }
 
-  private static int firstCloseAbove(List<StockOHLCV> window, double line) {
-    for (int i = 0; i < window.size(); i++) {
+  private static boolean clearsBodies(List<StockOHLCV> window, int from, double line) {
+    for (int i = from; i < window.size(); i++) {
+      StockOHLCV candle = window.get(i);
+      boolean bodyReaches = Math.min(openOf(candle), closeOf(candle)) <= line;
+      if (bodyReaches && !inDipAndRecover(window, i, line)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private static boolean inDipAndRecover(List<StockOHLCV> window, int index, double line) {
+    return dipThenRecover(window, index, line)
+        || (index > 0 && dipThenRecover(window, index - 1, line));
+  }
+
+  private static boolean dipThenRecover(List<StockOHLCV> window, int index, double line) {
+    return dippedBelow(window.get(index), line) && recoveredAbove(window, index, line);
+  }
+
+  private static int lastBreakBelow(List<StockOHLCV> window, double line) {
+    for (int i = window.size() - 1; i >= 0; i--) {
+      if (closeOf(window.get(i)) < line && !recoveredAbove(window, i, line)) {
+        return i;
+      }
+    }
+    return -1;
+  }
+
+  private static int firstCloseAbove(List<StockOHLCV> window, double line, int from) {
+    for (int i = from; i < window.size(); i++) {
       if (closeOf(window.get(i)) > line) {
         return i;
       }
